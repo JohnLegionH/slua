@@ -449,8 +449,9 @@ You are free to do whatever you please with scanners generated using flex;
 for them, you are not even bound by the above copyright.
 
 builtins.txt (embedded function and constant list)
-Generated from lsl-definitions v0.7.0 (Linden Lab). The licence text below is the
-LICENSE file at tag v0.7.0 of secondlife/lsl-definitions, in full:
+Generated from secondlife/lsl-definitions (Linden Lab); the SLua tree does not record
+the exact version. The licence text below is the LICENSE file at tag v0.7.0 of
+secondlife/lsl-definitions, in full (the same text as at later tags):
 
 MIT License
 
