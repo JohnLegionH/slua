@@ -283,7 +283,8 @@ static int lsl_cast_value(lua_State* L, const TValue* orig_val, LSLIType to_lsl_
             {
                 case LSLIType::LST_INTEGER:
                 {
-                    setintvalue(&new_tv, lsl_float_to_int(nvalue(val)));
+                    // Mono's cast takes a float32, so a float64 temporary is narrowed first
+                    setintvalue(&new_tv, lsl_float_to_int((float)nvalue(val)));
                     break;
                 }
                 case LSLIType::LST_STRING:
@@ -615,9 +616,30 @@ static int lsl_table_concat(lua_State *L)
 
 static int lsl_change_state(lua_State *L)
 {
-    // Yield the integer up to the VM host
-    luaL_checkinteger(L, 1);
-    return lua_yield(L, 1);
+    // Only records the request, the compiler emits the return that follows
+    int new_state = luaL_checkinteger(L, 1);
+    auto *sl_state = LUAU_GET_SL_VM_STATE(L);
+    if (sl_state->changeStateCb == nullptr)
+        luaL_error(L, "state changes are not supported here");
+    sl_state->changeStateCb(L, new_state);
+    return 0;
+}
+
+// Mono only looks at the low 5 bits of a shift count
+static int lsl_shift_left(lua_State *L)
+{
+    uint32_t val = (uint32_t)luaL_checkinteger(L, 1);
+    int count = luaL_checkinteger(L, 2) & 31;
+    luaSL_pushinteger(L, (int32_t)(val << count));
+    return 1;
+}
+
+static int lsl_shift_right(lua_State *L)
+{
+    int32_t val = luaL_checkinteger(L, 1);
+    int count = luaL_checkinteger(L, 2) & 31;
+    luaSL_pushinteger(L, val >> count);
+    return 1;
 }
 
 static int lsl_replace_axis(lua_State *L)
@@ -1257,6 +1279,17 @@ int luaSL_pushuuidstring(lua_State *L, const char *str)
     return luaSL_pushuuidlstring(L, str, strlen(str));
 }
 
+int luaSL_trypushuuidlstring(lua_State *L, const char *str, size_t len)
+{
+    if (len == 0)
+        return push_uuid_common(L, NULL_UUID, UUID_BYTES, true);
+
+    char uuid_bytes[UUID_BYTES] = {0};
+    if (!parse_uuid_str(str, len, uuid_bytes, true))
+        return 0;
+    return push_uuid_common(L, uuid_bytes, UUID_BYTES, true);
+}
+
 static int lsl_to_integer(lua_State *L)
 {
     luaL_checkany(L, 1);
@@ -1431,6 +1464,13 @@ int luaSL_checkindexlike(lua_State *L, int index)
     return val;
 }
 
+void luaSL_propagatethreaddata(lua_State *LP, lua_State *L)
+{
+    // No parent when a thread is being destroyed
+    if (LP != nullptr)
+        lua_setthreaddata(L, lua_getthreaddata(LP));
+}
+
 void luaSL_pushboollike(lua_State *L, int val)
 {
     bool compat_mode = lua_toboolean(L, lua_upvalueindex(1));
@@ -1447,6 +1487,8 @@ static const luaL_Reg lsllib[] = {
     {"is_key_truthy", lsl_is_key_truthy},
     {"replace_axis", lsl_replace_axis},
     {"change_state", lsl_change_state},
+    {"shift_left", lsl_shift_left},
+    {"shift_right", lsl_shift_right},
     {NULL, NULL},
 };
 
@@ -1488,7 +1530,7 @@ constexpr float ONE_PART_IN_A_MILLION = 0.000001f;
 constexpr float FP_MAG_THRESHOLD = 0.0000001f;
 
 // This logic largely copied from indra
-static inline void normalize_quaternion(const float* in, float* out)
+void normalize_quaternion(const float* in, float* out)
 {
     float mag = sqrtf(quaternion_dot(in, in));
     if (mag > FP_MAG_THRESHOLD)
@@ -1712,6 +1754,11 @@ int luaopen_sl(lua_State* L, int expose_internal_funcs)
     {
         luaL_errorL(L, "Tried to open sl module in non-SL VM");
     }
+    // DetectedEvent's methods and the events that carry one come from builtins.txt
+    if (!luauSL_builtins_loaded())
+    {
+        luaL_errorL(L, "Tried to open sl module before luauSL_init_global_builtins()");
+    }
 
     int top = lua_gettop(L);
 
@@ -1883,26 +1930,26 @@ void luaSL_set_constant_globals(lua_State* L)
     {
         switch (item.second.type)
         {
-        case Luau::SLConstantType::Quaternion:
+        case Luau::LST_QUATERNION:
         {
             const auto& quat = item.second.valueQuat;
             luaSL_pushquaternion(L, quat[0], quat[1], quat[2], quat[3]);
             break;
         }
-        case Luau::SLConstantType::Key:
+        case Luau::LST_KEY:
             luaSL_pushuuidlstring(L, item.second.valueString, item.second.stringLength);
             break;
-        case Luau::SLConstantType::String:
+        case Luau::LST_STRING:
             lua_pushlstring(L, item.second.valueString, item.second.stringLength);
             break;
-        case Luau::SLConstantType::Integer:
+        case Luau::LST_INTEGER:
             lua_pushnumber(L, (double)item.second.valueInteger);
             break;
-        case Luau::SLConstantType::Float:
+        case Luau::LST_FLOATINGPOINT:
             // We specifically truncate to 32-bit precision
             lua_pushnumber(L, (float)item.second.valueNumber);
             break;
-        case Luau::SLConstantType::Vector:
+        case Luau::LST_VECTOR:
         {
             const auto& vec = item.second.valueVector;
             lua_pushvector(L, vec[0], vec[1], vec[2]);

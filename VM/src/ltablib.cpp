@@ -16,8 +16,6 @@
 // ServerLua: yieldable table.sort
 #include "lyieldablemacros.h"
 
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauTableFindImprovement, false)
-
 static int foreachi(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -361,7 +359,7 @@ static int textend(lua_State* L)
 
 static void addfield(lua_State* L, luaL_Strbuf* b, int i, LuaTable* t)
 {
-    if (t && unsigned(i - 1) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
+    if (t && unsigned(i) - 1 < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
     {
         TString* ts = tsvalue(&t->array[i - 1]);
         luaL_addlstring(b, getstr(ts), ts->len);
@@ -872,7 +870,7 @@ static int tcreate(lua_State* L)
 }
 
 // ServerLua: made this yieldable due to __eq hooks. Upstream's
-// LuauTableFindImprovement / luaH_rawfind version was dropped intentionally.
+// luaH_rawfind version was dropped intentionally.
 DEFINE_YIELDABLE(tfind, 0)
 {
     YIELDABLE_RETURNS_DEFAULT;
@@ -931,6 +929,10 @@ DEFINE_YIELDABLE(tfind, 0)
             lua_pushinteger(L, i);
             return 1;
         }
+
+        // ServerLua: don't overflow i
+        if (i == INT_MAX)
+            break;
     }
 
     lua_pushnil(L);

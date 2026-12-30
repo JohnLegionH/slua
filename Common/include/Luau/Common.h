@@ -230,10 +230,10 @@ struct FValueVersionSetter
 // ServerLua: upstream FFlags SL runs with. Set by name so this needs
 // no link dependency on the modules that define them.
 #define SLUA_REQUIRED_FFLAGS(X) \
-    X("LuauSandboxFreezesVectorMetatable") \
     X("FixMathNoisePrecision") \
-    X("LuauLoadRemapOptionalUserdata") \
-    X("LuauPcallErrorContinuationReentry")
+    X("LuauCoroWrapFinalizeClear") \
+    X("LuauNoOverflows") \
+    X("LuauCompileNoOverflows")
 
 namespace Luau
 {

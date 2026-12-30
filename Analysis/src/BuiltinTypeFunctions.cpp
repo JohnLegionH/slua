@@ -24,10 +24,7 @@ LUAU_DYNAMIC_FASTINTVARIABLE(LuauStepRefineRecursionLimit, 64)
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
-LUAU_FASTFLAGVARIABLE(LuauSetmetatableOverrides)
-LUAU_FLAGVERSION(LuauSetmetatableOverrides, 2)
 LUAU_FASTFLAG(LuauTraverseScopeToFunction)
-LUAU_FASTFLAG(LuauOneBitAssumedConstraintTracking)
 
 namespace Luau
 {
@@ -132,16 +129,8 @@ static std::optional<TypePackId> solveFunctionCall(NotNull<TypeFunctionContext> 
 
     OverloadResolution resolution = resolver->resolveOverload(fnTy, argsPack, location, /* useFreeTypeBounds */ false);
 
-    if (FFlag::LuauOneBitAssumedConstraintTracking)
-    {
-        if (resolution.ok.empty() && resolution.potentialOverloads.empty())
-            return std::nullopt;
-    }
-    else
-    {
-        if (resolution.ok.empty() && resolution.potentialOverloads_DEPRECATED.empty())
-            return std::nullopt;
-    }
+    if (resolution.ok.empty() && resolution.potentialOverloads.empty())
+        return std::nullopt;
 
     SelectedOverload selected = resolution.getUnambiguousOverload();
 
@@ -1370,7 +1359,6 @@ TypeFunctionReductionResult<TypeId> refineTypeFunction(
 
         std::vector<TypeId> blockedTypes;
 
-        // Iteration through an unordered map. Not good!
         for (const auto& [ty, _] : normIntersection->tyvars)
         {
             auto followed = follow(ty);
@@ -1768,8 +1756,8 @@ bool computeKeysOf(
                 res = res && computeKeysOf(*mmType, result, seen, isRaw, ctx);
         }
 
-        if (classTy->parent)
-            res = res && computeKeysOf(follow(*classTy->parent), result, seen, isRaw, ctx);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(classTy) : classTy->parent)
+            res = res && computeKeysOf(follow(*parent), result, seen, isRaw, ctx);
 
         return res;
     }
@@ -2207,7 +2195,7 @@ TypeFunctionReductionResult<TypeId> indexFunctionImpl(
                 if (searchPropsAndIndexer(ty, externTy->props, externTy->indexer, properties, ctx))
                     continue; // Indexer was found in this class, so we can move on to the next
 
-                auto parent = externTy->parent;
+                auto parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(externTy) : externTy->parent;
                 bool foundInParent = false;
                 while (parent && !foundInParent)
                 {
@@ -2353,13 +2341,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-        if (FFlag::LuauSetmetatableOverrides)
-        {
-            // If there's already a metatable here then grab the underlying
-            // table instead.
-            if (auto mt = get<MetatableType>(table))
-                table = mt->table;
-        }
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(table))
+            table = mt->table;
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{table, metatableTy});
 
@@ -2380,13 +2365,10 @@ TypeFunctionReductionResult<TypeId> setmetatableTypeFunction(
         if (metatableMetamethod)
             return {std::nullopt, Reduction::Erroneous, {}, {}};
 
-        if (FFlag::LuauSetmetatableOverrides)
-        {
-            // If there's already a metatable here then grab the underlying
-            // table instead.
-            if (auto mt = get<MetatableType>(componentTy))
-                componentTy = mt->table;
-        }
+        // If there's already a metatable here then grab the underlying
+        // table instead.
+        if (auto mt = get<MetatableType>(componentTy))
+            componentTy = mt->table;
 
         TypeId withMetatable = ctx->arena->addType(MetatableType{componentTy, metatableTy});
         SimplifyResult simplified = simplifyUnion(ctx->builtins, ctx->arena, result, withMetatable);

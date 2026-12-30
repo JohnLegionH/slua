@@ -1,3 +1,5 @@
+# This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
+
 # Luau.Common Sources
 target_sources(Luau.Common PRIVATE
     Common/include/Luau/Common.h
@@ -256,6 +258,7 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/include/Luau/NonStrictTypeChecker.h
     Analysis/include/Luau/Normalize.h
     Analysis/include/Luau/OverloadResolver.h
+    Analysis/include/Luau/OrderedDenseHashMap.h
     Analysis/include/Luau/Polarity.h
     Analysis/include/Luau/Predicate.h
     Analysis/include/Luau/Quantify.h
@@ -264,6 +267,7 @@ target_sources(Luau.Analysis PRIVATE
     Analysis/include/Luau/RequireTracer.h
     Analysis/include/Luau/Scope.h
     Analysis/include/Luau/Simplify.h
+    Analysis/include/Luau/StackPusher.h
     Analysis/include/Luau/StructuralTypeEquality.h
     Analysis/include/Luau/Substitution.h
     Analysis/include/Luau/Subtyping.h
@@ -426,7 +430,6 @@ target_sources(Luau.VM PRIVATE
     VM/src/lvmexecute.cpp
     VM/src/lclass.cpp
     VM/src/lclasslib.cpp
-    VM/src/lvector.cpp
     VM/src/lvmload.cpp
     VM/src/lvmutils.cpp
 
@@ -450,7 +453,6 @@ target_sources(Luau.VM PRIVATE
     VM/src/ltable.h
     VM/src/ltm.h
     VM/src/ludata.h
-    VM/src/lvector.h
     VM/src/lvm.h
 
     # ServerLua: LSL specific stuff
@@ -491,9 +493,11 @@ target_sources(Luau.VM PRIVATE
 # ServerLua: Luau.Executor Sources
 target_sources(Luau.Executor PRIVATE
     Executor/include/Luau/Executor.h
+    Executor/include/Luau/Harness.h
     Executor/include/Luau/Script.h
 
     Executor/src/Executor.cpp
+    Executor/src/Harness.cpp
     Executor/src/Logging.cpp
     Executor/src/Scheduler.cpp
     Executor/src/Script.cpp
@@ -599,6 +603,7 @@ if(TARGET Luau.UnitTest)
         tests/NonStrictTypeChecker.test.cpp
         tests/Normalize.test.cpp
         tests/NotNull.test.cpp
+        tests/OrderedDenseHashMap.test.cpp
         tests/OverloadResolver.test.cpp
         tests/Parser.test.cpp
         tests/PrettyPrinter.test.cpp
@@ -669,6 +674,21 @@ if(TARGET Luau.UnitTest)
     )
 endif()
 
+if(TARGET Luau.PropTest)
+    file(GLOB_RECURSE LUAU_RAPIDCHECK_SOURCES CONFIGURE_DEPENDS "extern/rapidcheck/src/*.cpp")
+    target_sources(Luau.PropTest PRIVATE
+        ${LUAU_RAPIDCHECK_SOURCES}
+        tests/main.cpp
+        tests/RegisterCallbacks.cpp
+        tests/RegisterCallbacks.h
+        tests/property/TypeGenerators.cpp
+        tests/property/TypeGenerators.h
+        tests/property/SubtypingPropertyFixture.cpp
+        tests/property/SubtypingPropertyFixture.h
+        tests/property/Generators.test.cpp
+        tests/property/Subtyping.test.cpp)
+endif()
+
 if(TARGET Luau.Conformance)
     # Luau.Conformance Sources
     target_sources(Luau.Conformance PRIVATE
@@ -704,7 +724,6 @@ if(TARGET Luau.CLI.Test)
         CLI/src/Repl.cpp
         CLI/src/ReplRequirer.cpp
 
-        tests/ClassRuntimeErrors.test.cpp
         tests/ReplWithPathFixture.h
         tests/ReplWithPathFixture.cpp
         tests/RegisterCallbacks.h
@@ -764,5 +783,8 @@ endif()
 if(TARGET Luau.Harness.CLI)
     # ServerLua: Luau.Harness.CLI Sources
     target_sources(Luau.Harness.CLI PRIVATE
-        CLI/src/Harness.cpp)
+        CLI/include/Luau/ReplRequirer.h
+
+        CLI/src/Harness.cpp
+        CLI/src/ReplRequirer.cpp)
 endif()

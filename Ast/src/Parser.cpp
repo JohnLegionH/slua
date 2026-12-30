@@ -26,13 +26,14 @@ LUAU_DYNAMIC_FASTFLAGVARIABLE(DebugLuauReportReturnTypeVariadicWithTypeSuffix, f
 LUAU_FASTFLAGVARIABLE(LuauExportValueSyntax)
 LUAU_FLAGVERSION(LuauExportValueSyntax, 5)
 
-LUAU_FASTFLAGVARIABLE(DebugLuauNoInline)
+LUAU_FASTFLAGVARIABLE(LuauNoInline)
 LUAU_FASTFLAGVARIABLE(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAGVARIABLE(LuauAllowGlobalDeclarationToBeCalledClass)
-LUAU_FASTFLAGVARIABLE(LuauSingleTypeOptionalPackReturnsAttributeParens)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalSyntax)
 LUAU_FLAGVERSION(LuauExperimentalIfLocalSyntax, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAGVARIABLE(DebugLuauTryCatchSyntax)
+LUAU_FASTFLAGVARIABLE(LuauDeclarationFixCrashOnBadUnicode)
+LUAU_FASTFLAGVARIABLE(LuauTypeGroupInTypeArgumentsLocation)
 
 // Clip with DebugLuauReportReturnTypeVariadicWithTypeSuffix
 bool luau_telemetry_parsed_return_type_variadic_with_type_suffix = false;
@@ -102,7 +103,7 @@ AttributeEntry kAttributeEntries[] = {
 };
 
 std::pair<AttributeEntry, Luau::FValue<bool>&> kDebugAttributeEntries[] = {
-    {{"debugnoinline", AstAttr::Type::DebugNoinline, {}}, FFlag::DebugLuauNoInline},
+    {{"noinline", AstAttr::Type::NoInline, {}}, FFlag::LuauNoInline},
 };
 
 ParseError::ParseError(const Location& location, std::string message)
@@ -555,6 +556,8 @@ AstStat* Parser::parseStat()
         }
     }
 
+    if (FFlag::DebugLuauTryCatchSyntax && ident == "try")
+        return parseTry(expr->location);
 
     if (ident == "continue")
         return parseContinue(expr->location);
@@ -796,6 +799,137 @@ LUAU_NOINLINE AstStat* Parser::parseWhileLocalCondition(const Location& start)
     if (options.storeCstData)
         cstNodeMap[node] = allocator.alloc<CstStatWhile>(binding.annotation ? binding.colonPosition : Position::missing());
     return node;
+}
+
+// try block catch Name then block end
+//
+// LUAU_NOINLINE keeps the try/catch locals and error strings off parseStat's frame since this statement is rarely taken.
+LUAU_NOINLINE AstStat* Parser::parseTry(const Location& start)
+{
+    LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+    AstStatBlock* tryBody = parseTryBody();
+
+    if (!atCatchClause())
+    {
+        report(lexer.current().location, "Expected 'catch' when parsing try statement, got %s", lexer.current().toString().c_str());
+
+        tryBody->hasEnd = false;
+
+        // the catch clause is missing entirely, so an `end` here can only close the `try`
+        Location end = lexer.current().location;
+        bool hasEnd = lexer.current().type == Lexeme::ReservedEnd;
+        if (hasEnd)
+            nextLexeme();
+
+        Location missingLocation = Location(end.begin, end.begin);
+
+        // placeholder for the missing catch variable; it is never in scope, so it isn't pushed onto the local stack
+        AstLocal* catchVar =
+            allocator.alloc<AstLocal>(nameError, missingLocation, nullptr, functionStack.size() - 1, functionStack.back().loopDepth, nullptr);
+
+        AstStatBlock* catchBody = allocator.alloc<AstStatBlock>(missingLocation, AstArray<AstStat*>{nullptr, 0}, /* hasEnd= */ false);
+
+        AstStatTryCatch* node = allocator.alloc<AstStatTryCatch>(Location(start, end), tryBody, catchVar, catchBody);
+        if (options.storeCstData)
+            cstNodeMap[node] = allocator.alloc<CstStatTryCatch>(Position::missing(), Position::missing(), hasEnd ? end.begin : Position::missing());
+        return node;
+    }
+
+    tryBody->hasEnd = true;
+
+    Position catchPosition = lexer.current().location.begin;
+    nextLexeme(); // catch
+
+    Name catchName = parseName("catch variable");
+
+    if (lexer.current().type == ':')
+    {
+        report(lexer.current().location, "Type annotations are not allowed on the catch variable");
+
+        // parse and discard the annotation so that the rest of the statement still parses
+        nextLexeme();
+        parseType();
+    }
+
+    Lexeme matchThen = lexer.current();
+    bool hasThen = expectAndConsume(Lexeme::ReservedThen, "try statement");
+
+    unsigned int localsBegin = saveLocals();
+    AstLocal* catchVar = pushLocal(Binding(catchName));
+
+    AstStatBlock* catchBody = parseBlock();
+
+    restoreLocals(localsBegin);
+
+    Location end = lexer.current().location;
+
+    bool hasEnd = expectMatchEndAndConsume(Lexeme::ReservedEnd, matchThen);
+    catchBody->hasEnd = hasEnd;
+
+    AstStatTryCatch* node = allocator.alloc<AstStatTryCatch>(Location(start, end), tryBody, catchVar, catchBody);
+    if (options.storeCstData)
+        cstNodeMap[node] = allocator.alloc<CstStatTryCatch>(
+            catchPosition, hasThen ? matchThen.location.begin : Position::missing(), hasEnd ? end.begin : Position::missing()
+        );
+    return node;
+}
+
+// Same as parseBlock, except that the block also ends at a catch clause (see atCatchClause). Only the try body's own
+// statements are checked; blocks nested inside it are parsed by parseBlock and treat `catch` as an ordinary name.
+AstStatBlock* Parser::parseTryBody()
+{
+    LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+    unsigned int localsBegin = saveLocals();
+
+    TempVector<AstStat*> body(scratchStat);
+
+    const Position prevPosition = lexer.previousLocation().end;
+
+    while (!blockFollow(lexer.current()) && !atCatchClause())
+    {
+        unsigned int oldRecursionCount = recursionCounter;
+
+        incrementRecursionCounter("block");
+
+        AstStat* stat = parseStat();
+
+        recursionCounter = oldRecursionCount;
+
+        if (lexer.current().type == ';')
+        {
+            nextLexeme();
+            stat->hasSemicolon = true;
+            stat->location.end = lexer.previousLocation().end;
+        }
+
+        body.push_back(stat);
+
+        if (isStatLast(stat))
+            break;
+    }
+
+    const Location location = Location(prevPosition, lexer.current().location.begin);
+
+    AstStatBlock* result = allocator.alloc<AstStatBlock>(location, copy(body));
+
+    restoreLocals(localsBegin);
+
+    return result;
+}
+
+bool Parser::atCatchClause()
+{
+    LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+    if (lexer.current().type != Lexeme::Name || AstName(lexer.current().name) != "catch")
+        return false;
+
+    // `catch Name` and `catch then` are never valid statements today, so either one ends the try body. `then` is
+    // accepted so that a missing catch variable is reported as such instead of as a malformed statement.
+    Lexeme::Type next = lexer.lookahead().type;
+    return next == Lexeme::Name || next == Lexeme::ReservedThen;
 }
 
 // repeat block until exp
@@ -1513,7 +1647,9 @@ AstStat* Parser::parseReturn()
     TempVector<AstExpr*> list(scratchExpr);
     TempVector<Position> commaPositions(scratchPosition);
 
-    if (!blockFollow(lexer.current()) && lexer.current().type != ';')
+    // A bare `return` can end a try body, so a catch clause after it is not a return value. Outside a try body,
+    // `return catch Name` is never valid since `return` must be the last statement in its block.
+    if (!blockFollow(lexer.current()) && lexer.current().type != ';' && !(FFlag::DebugLuauTryCatchSyntax && atCatchClause()))
         parseExprList(list, options.storeCstData ? &commaPositions : nullptr);
 
     Location end = list.empty() ? start : list.back()->location;
@@ -2058,41 +2194,75 @@ AstStat* Parser::parseDeclaration(const Location& start, const AstArray<AstAttr*
             retTypes
         );
     }
-    // When FFlag::LuauAllowGlobalDeclarationToBeCalledClass is set, `declare class : T` is parsed as a
-    // global variable declaration whose name is `class`, not as a malformed class declaration. This allows
-    // us to support a global table like string/math/bit32 called `class`. CLI-203833 tracks the work to actually
-    // remove support for `declare class X [extends Y]` syntax.
-    else if (AstName(lexer.current().name) == "extern")
+    else if ((!FFlag::LuauDeclarationFixCrashOnBadUnicode || lexer.current().type == Lexeme::Name) && AstName(lexer.current().name) == "extern")
     {
-        if (AstName(lexer.current().name) == "extern")
+        if (FFlag::LuauDeclarationFixCrashOnBadUnicode)
         {
-            nextLexeme();
-            if (AstName(lexer.current().name) != "type")
+            nextLexeme(); // consume the `extern` token
+
+            if (lexer.current().type != Lexeme::Name)
+                return reportStatError(
+                    lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().toString().c_str()
+                );
+            else if (AstName(lexer.current().name) != "type")
                 return reportStatError(
                     lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().name
                 );
-        }
 
-        nextLexeme();
+            nextLexeme(); // consume the `type` token.
+        }
+        else
+        {
+            if (AstName(lexer.current().name) == "extern")
+            {
+                nextLexeme();
+                if (AstName(lexer.current().name) != "type")
+                    return reportStatError(
+                        lexer.current().location, {}, {}, "Expected `type` keyword after `extern`, but got %s instead", lexer.current().name
+                    );
+            }
+
+            nextLexeme();
+        }
 
         Location classStart = lexer.current().location;
         Name className = parseName("type name");
         std::optional<AstName> superName = std::nullopt;
 
-        if (AstName(lexer.current().name) == "extends")
+        if ((!FFlag::LuauDeclarationFixCrashOnBadUnicode || lexer.current().type == Lexeme::Name) && AstName(lexer.current().name) == "extends")
         {
             nextLexeme();
             superName = parseName("supertype name").name;
         }
 
-        if (AstName(lexer.current().name) != "with")
-            report(
-                lexer.current().location,
-                "Expected `with` keyword before listing properties of the external type, but got %s instead",
-                lexer.current().name
-            );
+        if (FFlag::LuauDeclarationFixCrashOnBadUnicode)
+        {
+            if (lexer.current().type != Lexeme::Name)
+                report(
+                    lexer.current().location,
+                    "Expected `with` keyword before listing properties of the external type, but got %s instead",
+                    lexer.current().toString().c_str()
+                );
+            else if (AstName(lexer.current().name) != "with")
+                report(
+                    lexer.current().location,
+                    "Expected `with` keyword before listing properties of the external type, but got %s instead",
+                    lexer.current().name
+                );
+            else
+                nextLexeme();
+        }
         else
-            nextLexeme();
+        {
+            if (AstName(lexer.current().name) != "with")
+                report(
+                    lexer.current().location,
+                    "Expected `with` keyword before listing properties of the external type, but got %s instead",
+                    lexer.current().name
+                );
+            else
+                nextLexeme();
+        }
 
         TempVector<AstDeclaredExternTypeProperty> props(scratchDeclaredClassProps);
         AstTableIndexer* indexer = nullptr;
@@ -2853,31 +3023,15 @@ AstTypePack* Parser::parseReturnType()
             AstType* inner = nullptr;
 
             bool parensBelongToInnerGroup = false;
-            if (FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens)
+            if (varargAnnotation == nullptr && isTypeFollow(lexer.current().type))
             {
-                if (varargAnnotation == nullptr && isTypeFollow(lexer.current().type))
-                {
-                    inner = allocator.alloc<AstTypeGroup>(location, result[0]);
-                    parensBelongToInnerGroup = true;
-                    if (options.storeCstData)
-                        cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
-                }
-                else
-                    inner = result[0];
+                inner = allocator.alloc<AstTypeGroup>(location, result[0]);
+                parensBelongToInnerGroup = true;
+                if (options.storeCstData)
+                    cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
             }
             else
-            {
-                if (varargAnnotation == nullptr)
-                {
-                    inner = allocator.alloc<AstTypeGroup>(location, result[0]);
-
-                    if (options.storeCstData)
-                        cstNodeMap[inner] = allocator.alloc<CstTypeGroup>(closeParenFound ? closeParenthesesPosition : Position::missing());
-                }
-                else
-                    inner = result[0];
-            }
-
+                inner = result[0];
 
             AstType* returnType = parseTypeSuffix(inner, begin.location);
 
@@ -2891,19 +3045,13 @@ AstTypePack* Parser::parseReturnType()
 
             AstTypePackExplicit* node =
                 allocator.alloc<AstTypePackExplicit>(Location{location.begin, endPos}, AstTypeList{copy(&returnType, 1), varargAnnotation});
-            if (FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens && options.storeCstData)
+            if (options.storeCstData)
             {
                 cstNodeMap[node] = parensBelongToInnerGroup
                                        ? allocator.alloc<CstTypePackExplicit>()
                                        : allocator.alloc<CstTypePackExplicit>(location.begin, closeParenthesesPosition, copy(commaPositions));
-                return node;
             }
-            else
-            {
-                if (options.storeCstData)
-                    cstNodeMap[node] = allocator.alloc<CstTypePackExplicit>();
-                return node;
-            }
+            return node;
         }
 
         AstTypePackExplicit* node = allocator.alloc<AstTypePackExplicit>(location, AstTypeList{copy(result), varargAnnotation});
@@ -4924,7 +5072,9 @@ AstArray<AstTypeOrPack> Parser::parseTypeParams(Position* openingPosition, TempV
                         // parenthesized type.
                         auto parenthesizedType = explicitTypePack->typeList.types.data[0];
 
-                        AstTypeGroup* typeGroup = allocator.alloc<AstTypeGroup>(parenthesizedType->location, parenthesizedType);
+                        Location groupLocation =
+                            FFlag::LuauTypeGroupInTypeArgumentsLocation ? Location(begin, lexer.previousLocation()) : parenthesizedType->location;
+                        AstTypeGroup* typeGroup = allocator.alloc<AstTypeGroup>(groupLocation, parenthesizedType);
 
                         if (options.storeCstData)
                         {

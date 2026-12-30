@@ -35,8 +35,6 @@
 
 #include <string.h>
 
-LUAU_DYNAMIC_FASTFLAG(LuauTableFindImprovement)
-
 // Set this to 1 to change the hash function to something different (and possibly trivial). Useful
 // for checking if a Lua program's behavior depends on the hash function.
 #define ALT_HASH_FUNCTION (0)
@@ -54,6 +52,8 @@ static_assert(offsetof(LuaNode, val) == 0, "Unexpected Node memory layout, point
 static_assert(TKey{{NULL}, {0}, LUA_TDEADKEY, 0}.tt == LUA_TDEADKEY, "not enough bits for tt");
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, MAXSIZE - 1}.next == MAXSIZE - 1, "not enough bits for next");
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, -(MAXSIZE - 1)}.next == -(MAXSIZE - 1), "not enough bits for next");
+
+static_assert(LUA_TNIL == 0, "luaH_clear expects LUA_TNIL to be 0");
 
 // empty hash data points to dummynode so that we can always dereference it
 const LuaNode luaH_dummynode = {
@@ -294,62 +294,6 @@ LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TGCO>(const LuaTable* t, GCObje
     return hashpointer(t, key);
 }
 
-// TODO: remove with FFlagLuauTableFindImprovement
-// For static luaO_rawequalKey dispatch on a known tag (or GCO). Only used specializations are implemented
-template<int Tag, typename T>
-static LUAU_FORCEINLINE int rawequalkeyvalue(const TKey* t1, T key) = delete;
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TBOOLEAN>(const TKey* t1, int key)
-{
-    return bvalue(t1) == key;
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TNUMBER>(const TKey* t1, double key)
-{
-    return luai_numeq(nvalue(t1), key);
-}
-
-// ServerLua: integer support
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TINTEGER>(const TKey* t1, int64_t key)
-{
-    return luai_inteq(lvalue(t1), key);
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TVECTOR>(const TKey* t1, const LUA_VECTOR_TYPE* key)
-{
-    return luai_veceq(vvalue(t1), key);
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TGCO>(const TKey* t1, GCObject* key)
-{
-    return gcvalue(t1) == key;
-}
-
-// Lookup a node in the main position of the key or look through the node chain
-template<int Tag, typename T>
-static LUAU_FORCEINLINE const TValue* chainsearchtagged_DEPRECATED(const LuaTable* t, T key, int keytag)
-{
-    LuaNode* n = mainpositiontagged<Tag>(t, key);
-
-    // check whether `key' is somewhere in the chain
-    for (;;)
-    {
-        if (ttype(gkey(n)) == keytag && rawequalkeyvalue<Tag>(gkey(n), key))
-            return gval(n);
-
-        if (gnext(n) == 0)
-            break;
-        n += gnext(n);
-    }
-
-    return luaO_nilobject;
-}
-
 // For static raw equality dispatch on a known tag
 template<typename Obj, typename T>
 LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, T rhs) = delete;
@@ -438,7 +382,8 @@ static int rawfindarray(const LuaTable* t, int startpos, T value, int valuetag)
 
 static LUAU_NOINLINE int rawfindnode(const LuaTable* t, int startpos, const TValue* value)
 {
-    for (int i = startpos;; i++)
+    // cast to unsigned to avoid a signed integer overflow
+    for (unsigned i = unsigned(startpos); int(i) > 0; i++)
     {
         const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
 
@@ -1310,67 +1255,33 @@ const TValue* luaH_getp(LuaTable* t, void* key, int tag)
 */
 const TValue* luaH_get(LuaTable* t, const TValue* key)
 {
-    if (DFFlag::LuauTableFindImprovement)
+    switch (ttype(key))
     {
-        switch (ttype(key))
-        {
-        case LUA_TNIL:
-            return luaO_nilobject;
-        case LUA_TBOOLEAN:
-            return chainsearchtagged<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
-        case LUA_TLIGHTUSERDATA:
-            return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
-        case LUA_TNUMBER:
-        {
-            int k;
-            double n = nvalue(key);
-            luai_num2int(k, n);
-            if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
-                return luaH_getnum(t, k);             // use specialized version
+    case LUA_TNIL:
+        return luaO_nilobject;
+    case LUA_TBOOLEAN:
+        return chainsearchtagged<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
+    case LUA_TLIGHTUSERDATA:
+        return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
+    case LUA_TNUMBER:
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
+            return luaH_getnum(t, k);             // use specialized version
 
-            return chainsearchtagged<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
-        }
-        // ServerLua: integer support
-        case LUA_TINTEGER:
-            return chainsearchtagged<LUA_TINTEGER>(t, lvalue(key), LUA_TINTEGER);
-        case LUA_TVECTOR:
-            return chainsearchtagged<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
-        case LUA_TSTRING:
-            return luaH_getstr(t, tsvalue(key));
-        default:
-            return chainsearchtagged<LUA_TGCO>(t, gcvalue(key), ttype(key));
-        }
+        return chainsearchtagged<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
     }
-    else
-    {
-        switch (ttype(key))
-        {
-        case LUA_TNIL:
-            return luaO_nilobject;
-        case LUA_TBOOLEAN:
-            return chainsearchtagged_DEPRECATED<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
-        case LUA_TLIGHTUSERDATA:
-            return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
-        case LUA_TNUMBER:
-        {
-            int k;
-            double n = nvalue(key);
-            luai_num2int(k, n);
-            if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
-                return luaH_getnum(t, k);             // use specialized version
-
-            return chainsearchtagged_DEPRECATED<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
-        }
-        // ServerLua: integer support
-        case LUA_TINTEGER:
-            return chainsearchtagged_DEPRECATED<LUA_TINTEGER>(t, lvalue(key), LUA_TINTEGER);
-        case LUA_TVECTOR:
-            return chainsearchtagged_DEPRECATED<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
-        case LUA_TSTRING:
-            return luaH_getstr(t, tsvalue(key));
-        default:
-            return chainsearchtagged_DEPRECATED<LUA_TGCO>(t, gcvalue(key), ttype(key));
-        }
+    // ServerLua: integer support
+    case LUA_TINTEGER:
+        return chainsearchtagged<LUA_TINTEGER>(t, lvalue(key), LUA_TINTEGER);
+    case LUA_TVECTOR:
+        return chainsearchtagged<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
+    case LUA_TSTRING:
+        return luaH_getstr(t, tsvalue(key));
+    default:
+        return chainsearchtagged<LUA_TGCO>(t, gcvalue(key), ttype(key));
     }
 }
 
@@ -1585,9 +1496,9 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 void luaH_clear(LuaTable* tt)
 {
     // clear array part
-    for (int i = 0; i < tt->sizearray; ++i)
+    if (tt->sizearray > 0)
     {
-        setnilvalue(&tt->array[i]);
+        memset(tt->array, 0, sizeof(TValue) * tt->sizearray);
     }
 
     maybesetaboundary(tt, 0);
@@ -1597,13 +1508,8 @@ void luaH_clear(LuaTable* tt)
     {
         int size = sizenode(tt);
         tt->lastfree = size;
-        for (int i = 0; i < size; ++i)
-        {
-            LuaNode* n = gnode(tt, i);
-            setnilvalue(gkey(n));
-            setnilvalue(gval(n));
-            gnext(n) = 0;
-        }
+
+        memset(tt->node, 0, sizeof(LuaNode) * size);
     }
 
     // back to empty -> no tag methods present

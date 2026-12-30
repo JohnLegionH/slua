@@ -7,9 +7,9 @@
 #include "ltable.h"
 #include "lgc.h"
 #include "lnumutils.h"
+#include "lmem.h"
 #include "ldo.h"
 #include "lbuffer.h"
-#include "lvector.h"
 
 #include <math.h>
 #include <string.h>
@@ -25,6 +25,8 @@
 #include <cpuid.h> // on MSVC this comes from intrin.h
 #endif
 #endif
+
+LUAU_FASTFLAG(LuauNoOverflows)
 
 // luauF functions implement FASTCALL instruction that performs a direct execution of some builtin functions from the VM
 // The rule of thumb is that FASTCALL functions can not call user code, yield, fail, or reallocate stack.
@@ -626,7 +628,8 @@ static int luauF_extract(lua_State* L, StkId res, TValue* arg0, int nresults, St
             double a3 = nvalue(args + 1);
             int w = luai_num2int_safe(a3); // ServerLua
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n >> f) & m;
@@ -719,7 +722,8 @@ static int luauF_replace(lua_State* L, StkId res, TValue* arg0, int nresults, St
             double a4 = nvalue(args + 2);
             int w = luai_num2int_safe(a4); // ServerLua
 
-            if (f >= 0 && w > 0 && f + w <= 32)
+            // cast to unsigned to avoid a signed integer overflow
+            if (f >= 0 && w > 0 && (FFlag::LuauNoOverflows ? unsigned(f) + w <= 32 : f + w <= 32))
             {
                 uint32_t m = ~(0xfffffffeu << (w - 1));
                 uint32_t r = (n & ~(m << f)) | ((v & m) << f);

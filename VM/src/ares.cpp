@@ -187,7 +187,6 @@ typedef uint64_t ares_size_t;
 #define ERIS_ERR_TABLE_COUNT "table had a different key count after "\
                                 "deserialize, expected %d, got %d"
 #define ERIS_ERR_THREAD "cannot persist currently running thread"
-#define ERIS_ERR_FINALIZERS "cannot persist coroutine finalizers"
 #define ERIS_ERR_THREADCI "invalid callinfo"
 #define ERIS_ERR_UPVAL_IDX "invalid upvalue index %d"
 #define ERIS_ERR_THREADCTX "bad C continuation function"
@@ -418,7 +417,10 @@ static const lua_Number kHeaderNumber = (lua_Number)-1.234567890;
  * BLOCK_REQUIRED for it. To add one: define the id, OR its bit into
  * kAresFeaturesSupported, bump ARES_FORMAT_MINOR, and add a golden fixture. */
 enum AresFeature : uint8_t {
-  /* ARES_FEATURE_EXAMPLE = 0, */
+  /* A thread's pending coroutine.finally() callbacks */
+  ARES_FEATURE_THREAD_FINALIZERS = 0,
+  /* A thread's base, when it isn't what default_thread_base() gives */
+  ARES_FEATURE_THREAD_BASE = 1,
 
   /* Test-only, never required, so they sit past the ids the required mask
    * can name. UTAG_ARES_TEST's, see p_userdata: */
@@ -433,7 +435,9 @@ enum AresFeature : uint8_t {
 
 /* The features this build implements: the most a reader can be asked to
  * require. */
-static const uint64_t kAresFeaturesSupported = 0;
+static const uint64_t kAresFeaturesSupported =
+    ARES_FEATURE_BIT(ARES_FEATURE_THREAD_FINALIZERS) |
+    ARES_FEATURE_BIT(ARES_FEATURE_THREAD_BASE);
 
 /* Records that carry a length prefix: the VM-shaped ones whose layout tracks
  * the VM. Strings and buffers are self-delimiting, scalars never grow. Class
@@ -484,6 +488,8 @@ static inline bool ares_type_is_tvalue(AresType type) {
 #define LUTAG_ARES_BOXED_NIL (LUTAG_ARES_START)
 #define LUTAG_ARES_UPREF (LUTAG_ARES_START + 1)
 #define LUTAG_ARES_PROTO (LUTAG_ARES_START + 2)
+// An `UpVal*` left in an upval table's UVTOCL slot by u_thread
+#define LUTAG_ARES_OPEN_UPVAL (LUTAG_ARES_START + 3)
 
 /* }======================================================================== */
 
@@ -2781,6 +2787,12 @@ u_closure(Info *info) {                                                /* ... */
         lua_rawseti(info->L, -2, UVTONU);                      /* ... lcl tbl */
         setupvalue(info->L, upval_cont, luaF_newupval(info->L));
       }
+      else if (UpVal *open_uv = (UpVal*)lua_tolightuserdatatagged(info->L, -1, LUTAG_ARES_OPEN_UPVAL)) {
+                                                           /* ... lcl tbl ouv */
+        // The owning thread was unpersisted first, share its open upval.
+        lua_pop(info->L, 1);                                   /* ... lcl tbl */
+        setupvalue(info->L, upval_cont, open_uv);
+      }
       else {                                              /* ... lcl tbl olcl */
         // This upval was already referenced in another closure, pull it off.
         Closure *ocl;
@@ -2866,6 +2878,13 @@ u_closure(Info *info) {                                                /* ... */
 
 /** ======================================================================== */
 
+/* Where a thread's base sits unless it yielded values nobody has popped yet:
+ * lua_yield() leaves it at top - nresults, everything else at the frame's. */
+static StkId
+default_thread_base(lua_State *thread) {
+  return thread->status == LUA_YIELD ? thread->top : thread->ci->base;
+}
+
 CLANG_NOOPT static void GCC_NOOPT
 p_thread(Info *info) {                                          /* ... thread */
   eris_checkstack(info->L, 3);
@@ -2880,12 +2899,6 @@ p_thread(Info *info) {                                          /* ... thread */
    * running thread. And we use the stack. So yeah, really not a good idea. */
   if (thread == info->L) {
     eris_error(info, ERIS_ERR_THREAD);
-    return; /* not reached */
-  }
-
-  // The format doesn't carry coroutine.finally() callbacks yet, refuse rather than drop them.
-  if (thread->finalizers != nullptr) {
-    eris_error(info, ERIS_ERR_FINALIZERS);
     return; /* not reached */
   }
 
@@ -3078,6 +3091,23 @@ p_thread(Info *info) {                                          /* ... thread */
   WRITE_VALUE(0, ares_size_t);
   lua_pop(info->L, 1);                                          /* ... thread */
   poppath(info);
+
+  // Pending coroutine.finally() callbacks. Required: the table takes a reference number.
+  if (thread->finalizers != nullptr) {
+    BlockWriter blk(info, ARES_FEATURE_THREAD_FINALIZERS, BLOCK_REQUIRED);
+    pushpath(info, ".finalizers");
+    sethvalue(info->L, info->L->top, thread->finalizers);
+    eris_incr_top(info->L);                                 /* ... thread tbl */
+    persist(info);
+    lua_pop(info->L, 1);                                        /* ... thread */
+    poppath(info);
+  }
+
+  // Required: a reader that skipped it would misframe the pending values.
+  if (thread->base != default_thread_base(thread)) {
+    BlockWriter blk(info, ARES_FEATURE_THREAD_BASE, BLOCK_REQUIRED);
+    WRITE_VALUE(eris_savestackidx(thread, thread->base), ares_size_t);
+  }
   eris_assert(lua_type(info->L, -1) == LUA_TTHREAD);
 }
 
@@ -3369,6 +3399,8 @@ u_thread(Info *info) {                                                 /* ... */
   poppath(info);
   UNLOCK(thread);
 
+  thread->base = default_thread_base(thread);
+
   /* Get from context: only zero for dead threads, otherwise one. */
   thread->nCcalls = thread->status != LUA_OK || lua_gettop(thread) != 0;
 
@@ -3437,11 +3469,31 @@ u_thread(Info *info) {                                                 /* ... */
 
     /* Store open upvalue in table for future references. */
     LOCK(thread);
+    lua_pushlightuserdatatagged(info->L, nuv, LUTAG_ARES_OPEN_UPVAL);
+                                                        /* ... thread tbl ouv */
+    lua_rawseti(info->L, -2, UVTOCL);                       /* ... thread tbl */
     lua_pop(info->L, 1);                                        /* ... thread */
     poppath(info);
     UNLOCK(thread);
   }
   poppath(info);
+
+  for (uint8_t feature : blocks(info)) {
+    switch (feature) {
+      case ARES_FEATURE_THREAD_FINALIZERS:
+        pushpath(info, ".finalizers");
+        unpersist(info);                                    /* ... thread tbl */
+        eris_checktype(info, -1, LUA_TTABLE);
+        thread->finalizers = hvalue(info->L->top - 1);
+        luaC_objbarrier(info->L, thread, thread->finalizers);
+        lua_pop(info->L, 1);                                    /* ... thread */
+        poppath(info);
+        break;
+      case ARES_FEATURE_THREAD_BASE:
+        u_stackidx(info, thread, &thread->base, thread->top);
+        break;
+    }
+  }
 
   luaC_threadbarrier(thread);
 

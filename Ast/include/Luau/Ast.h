@@ -218,7 +218,7 @@ public:
         Checked,
         Native,
         Deprecated,
-        DebugNoinline,
+        NoInline,
         Unknown
     };
 
@@ -822,6 +822,23 @@ public:
 
     // Location of the `=` in a `while local`/`while const` binding
     std::optional<Location> conditionEqualsLocation;
+};
+
+// try tryBody catch catchVar then catchBody end
+class AstStatTryCatch : public AstStat
+{
+public:
+    LUAU_RTTI(AstStatTryCatch)
+
+    AstStatTryCatch(const Location& location, AstStatBlock* tryBody, AstLocal* catchVar, AstStatBlock* catchBody);
+
+    void visit(AstVisitor* visitor) override;
+
+    AstStatBlock* tryBody;
+
+    // Bound to the caught error and in scope for catchBody only
+    AstLocal* catchVar;
+    AstStatBlock* catchBody;
 };
 
 class AstStatRepeat : public AstStat
@@ -1647,6 +1664,10 @@ public:
         return visit(static_cast<AstStat*>(node));
     }
     virtual bool visit(class AstStatWhile* node)
+    {
+        return visit(static_cast<AstStat*>(node));
+    }
+    virtual bool visit(class AstStatTryCatch* node)
     {
         return visit(static_cast<AstStat*>(node));
     }

@@ -15,7 +15,8 @@
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTFLAG(LuauFixNormalizeFunctionIntersections)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(LuauDecomposeIntersectionOfFreeType)
+LUAU_FASTFLAG(LuauSupportNegationOfIntersectionType)
+LUAU_FASTFLAG(LuauNormalizerBuildsUnionsWithUnionBuilder)
 
 using namespace Luau;
 
@@ -641,6 +642,25 @@ TEST_CASE_FIXTURE(NormalizeFixture, "union_of_union")
     )")));
 }
 
+TEST_CASE_FIXTURE(NormalizeFixture, "indexer_key_union_with_no_inhabited_members_collapses_to_never")
+{
+    ScopedFastFlag sff{FFlag::LuauNormalizerBuildsUnionsWithUnionBuilder, true};
+    getBuiltins();
+
+    // Use distinct never nodes so the merged key union cannot reuse either input union.
+    TypeId leftKey = arena.addType(UnionType{{builtinTypes->neverType, arena.addType(NeverType{})}});
+    TypeId rightKey = arena.addType(UnionType{{builtinTypes->neverType, arena.addType(NeverType{})}});
+    TypeId left = arena.addType(TableType{{}, TableIndexer{leftKey, builtinTypes->numberType}, {}, TableState::Sealed});
+    TypeId right = arena.addType(TableType{{}, TableIndexer{rightKey, builtinTypes->numberType}, {}, TableState::Sealed});
+
+    const auto norm = normalize(arena.addType(IntersectionType{{left, right}}));
+    REQUIRE(norm);
+    const TableType* table = get<TableType>(typeFromNormal(*norm));
+    REQUIRE(table);
+    REQUIRE(table->indexer);
+    CHECK_EQ(builtinTypes->neverType, table->indexer->indexType);
+}
+
 TEST_CASE_FIXTURE(NormalizeFixture, "union_of_negations")
 {
     CHECK(R"(string & ~"world")" == toString(normal(R"(
@@ -1169,7 +1189,7 @@ TEST_CASE_FIXTURE(NormalizeFixture, "negation_of_testable_intersection_type_1")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
-    ScopedFastFlag _{FFlag::LuauDecomposeIntersectionOfFreeType, true};
+    ScopedFastFlag _{FFlag::LuauSupportNegationOfIntersectionType, true};
 
     IntersectionBuilder ib{NotNull{&arena}, NotNull{getBuiltins()}};
     ib.add(getBuiltins()->numberType);
@@ -1191,7 +1211,7 @@ TEST_CASE_FIXTURE(NormalizeFixture, "negation_of_testable_intersection_type_2")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
-    ScopedFastFlag sff{FFlag::LuauDecomposeIntersectionOfFreeType, true};
+    ScopedFastFlag _{FFlag::LuauSupportNegationOfIntersectionType, true};
 
     IntersectionBuilder ib{NotNull{&arena}, NotNull{getBuiltins()}};
     ib.add(getBuiltins()->unknownType);
@@ -1213,7 +1233,7 @@ TEST_CASE_FIXTURE(NormalizeFixture, "negation_of_testable_intersection_type_3")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
-    ScopedFastFlag _{FFlag::LuauDecomposeIntersectionOfFreeType, true};
+    ScopedFastFlag _{FFlag::LuauSupportNegationOfIntersectionType, true};
 
     IntersectionBuilder ib{NotNull{&arena}, NotNull{getBuiltins()}};
     ib.add(getBuiltins()->neverType);
@@ -1235,7 +1255,7 @@ TEST_CASE_FIXTURE(NormalizeFixture, "negation_of_testable_intersection_type_4")
 {
     DOES_NOT_PASS_OLD_SOLVER_GUARD();
 
-    ScopedFastFlag _{FFlag::LuauDecomposeIntersectionOfFreeType, true};
+    ScopedFastFlag _{FFlag::LuauSupportNegationOfIntersectionType, true};
 
     IntersectionBuilder ib{NotNull{&arena}, NotNull{getBuiltins()}};
     auto fooTy = arena.addType(SingletonType{StringSingleton{"foo"}});

@@ -4,7 +4,7 @@
 #include "Luau/Common.h"
 #include "Luau/IrData.h"
 
-LUAU_FASTFLAG(LuauCodegenX64ConflictCheck)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -12,7 +12,7 @@ namespace CodeGen
 {
 
 template<typename T>
-static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
+void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
 {
     // For correct analysis, all instruction uses must be handled before handling the definitions
     switch (inst.cmd)
@@ -262,8 +262,7 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
     case IrCmd::ROUND_NUM:
     case IrCmd::SQRT_NUM:
     case IrCmd::ABS_NUM:
-        if (FFlag::LuauCodegenX64ConflictCheck)
-            visitor.maybeUse(OP_A(inst));
+        visitor.maybeUse(OP_A(inst));
         break;
     case IrCmd::CHECK_TRUTHY:
     case IrCmd::ADD_NUM:
@@ -274,12 +273,40 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
     case IrCmd::MOD_NUM:
     case IrCmd::MIN_NUM:
     case IrCmd::MAX_NUM:
+    case IrCmd::CHECK_CMP_NUM:
     case IrCmd::JUMP_CMP_NUM:
-        if (FFlag::LuauCodegenX64ConflictCheck)
-        {
-            visitor.maybeUse(OP_A(inst));
-            visitor.maybeUse(OP_B(inst));
-        }
+        visitor.maybeUse(OP_A(inst));
+        visitor.maybeUse(OP_B(inst));
+        break;
+
+    case IrCmd::CALL_ATOMIC_GC:
+    case IrCmd::CALL_ATOMIC_GC_GATED:
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+        visitor.def(OP_C(inst));
+        break;
+
+    case IrCmd::FALLBACK_NEWCLASS:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        visitor.maybeUse(OP_C(inst));
+
+        visitor.def(OP_B(inst));
+        break;
+
+    case IrCmd::FALLBACK_NEWCLASSMEMBER:
+    case IrCmd::FALLBACK_SETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        visitor.use(OP_B(inst));
+        visitor.use(OP_C(inst));
+        break;
+
+    case IrCmd::FALLBACK_GETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        visitor.use(OP_C(inst));
+
+        if (unsigned flags = function.uintOp(OP_D(inst)); (flags & 0x1u) != 0)
+            visitor.defRange(vmRegOp(OP_B(inst)), 2);
+        else
+            visitor.def(OP_B(inst));
         break;
 
     default:
@@ -291,7 +318,7 @@ static void visitVmRegDefsUses(T& visitor, IrFunction& function, IrInst& inst)
 }
 
 template<typename T>
-static void visitVmRegDefsUses(T& visitor, IrFunction& function, const IrBlock& block)
+void visitVmRegDefsUses(T& visitor, IrFunction& function, const IrBlock& block)
 {
     for (uint32_t instIdx = block.start; instIdx <= block.finish; instIdx++)
     {

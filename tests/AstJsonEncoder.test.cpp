@@ -12,11 +12,11 @@
 using namespace Luau;
 
 
-LUAU_FASTFLAG(LuauSingleTypeOptionalPackReturnsAttributeParens)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 
 struct JsonEncoderFixture
 {
@@ -442,6 +442,18 @@ TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatWhile_while_const")
     CHECK(toJson(statement) == expected);
 }
 
+TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatTryCatch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStat* statement = expectParseStatement("try catch e then end");
+
+    std::string_view expected =
+        R"({"type":"AstStatTryCatch","location":"0,0 - 0,20","tryBody":{"type":"AstStatBlock","location":"0,3 - 0,4","hasEnd":true,"body":[]},"catchVar":{"luauType":null,"name":"e","isConst":false,"type":"AstLocal","location":"0,10 - 0,11"},"catchBody":{"type":"AstStatBlock","location":"0,16 - 0,17","hasEnd":true,"body":[]}})";
+
+    CHECK(toJson(statement) == expected);
+}
+
 TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatRepeat")
 {
     AstStat* statement = expectParseStatement("repeat until true");
@@ -577,8 +589,6 @@ TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatDeclareClass")
 
 TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_annotation")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     AstStat* statement = expectParseStatement("type T = ((number) -> (string | nil)) & ((string) -> ())");
 
     std::string_view expected =

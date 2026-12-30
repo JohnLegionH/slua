@@ -3,6 +3,7 @@
 #include "Luau/Type.h"
 #include "lua.h"
 #include "lualib.h"
+#include "ares.h"
 #include "luacode.h"
 #include "luacodegen.h"
 #include "luajitinliner.h"
@@ -63,35 +64,29 @@ void luaC_validate(lua_State* L);
 LUAU_FASTFLAG(DebugLuauAbortingChecks)
 LUAU_FASTFLAG(LuauRuntimeFeedback)
 LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
-LUAU_FASTFLAG(LuauCodegenUserdataDirect)
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAG(LuauBytecodeFold)
 LUAU_FASTFLAG(LuauBytecodeSlotAlloc)
-LUAU_FASTFLAG(LuauCodegenA64BitlrotateSelf)
-LUAU_FASTFLAG(LuauEmitCallFeedback)
-LUAU_FASTFLAG(LuauCodegenFastcallAnalysisLimit)
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
+LUAU_FASTFLAG(LuauInlinerNamecallSelfFromMove)
+LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
 LUAU_FASTINT(CodegenHeuristicsInstructionLimit)
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
-LUAU_FASTFLAG(DebugLuauBufferVectorFastcalls)
-LUAU_FASTFLAG(LuauCodegenA64ReloadLargeConstOffset)
+LUAU_FASTFLAG(LuauBufferVectorLibrary)
+LUAU_FASTFLAG(LuauBufferVectorFastcalls)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 LUAU_FASTFLAG(LuauGcTraceUdata)
 LUAU_DYNAMIC_FASTFLAG(LuauGcHeapShrinkFix)
-LUAU_FASTFLAG(LuauPcallErrorContinuationReentry)
-LUAU_FASTFLAG(LuauEmitCallFeedback)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
-LUAU_FASTFLAG(LuauSandboxFreezesVectorMetatable)
 LUAU_FASTFLAG(LuauBufferCage)
-LUAU_FASTFLAG(LuauCoroutineFinally)
-LUAU_FASTFLAG(LuauCoroutineFinallyAnalysis)
-LUAU_FASTFLAG(LuauCodegenDseTrackTagInvalidation)
-LUAU_FASTFLAG(LuauCodegenCmpAnySideEffecting)
+LUAU_FASTFLAG(LuauToobigErrorDetails)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
-LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
+LUAU_FASTFLAG(LuauCoroWrapFinalizeClear)
+LUAU_FASTFLAG(LuauProtectedErrorBeforeHandler)
+LUAU_FASTFLAG(LuauCompileNoOverflows)
+LUAU_FASTFLAG(LuauNoOverflows)
+LUAU_FASTFLAG(LuauBytecodeLongJumpParse)
+LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 
 #ifndef LUAU_CONFORMANCE_SOURCE_DIR
 // Walks up from the current directory looking for the Client folder,
@@ -169,7 +164,8 @@ static int lua_loadstring(lua_State* L)
     const char* s = luaL_checklstring(L, 1, &l);
     const char* chunkname = luaL_optstring(L, 2, s);
 
-    lua_setsafeenv(L, LUA_ENVIRONINDEX, false);
+    if (luaL_optboolean(L, 3, 1) == 1)
+        lua_setsafeenv(L, LUA_GLOBALSINDEX, false);
 
     size_t bytecodeSize = 0;
     char* bytecode = luau_compile(s, l, nullptr, &bytecodeSize);
@@ -381,6 +377,9 @@ static StateRef runConformance(
     lua_pushboolean(L, true);
     lua_setglobal(L, "limitedstack");
 #endif
+
+    lua_pushinteger(L, LUAI_MAXCSTACK);
+    lua_setglobal(L, "maxcstack");
 
     // Extra test-specific setup
     if (setup)
@@ -1641,6 +1640,56 @@ TEST_CASE("Ares forkserver padded")
     runForkserverRoundTrips(7);
 }
 
+TEST_CASE("Ares keeps a yielded thread's top")
+{
+    // What the host sees pending on a yielded thread survives a round trip
+    std::string source;
+    int pending = 0;
+
+    SUBCASE("nothing yielded")
+    {
+        source = "local a, b, c = 1, 2, 3 local got = coroutine.yield() return got, a + b + c";
+        pending = 0;
+    }
+
+    SUBCASE("yielded values not yet popped")
+    {
+        source = "local a, b, c = 1, 2, 3 local got = coroutine.yield(10, 20) return got, a + b + c";
+        pending = 2;
+    }
+
+    StateRef globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+    luaL_openlibs(L);
+
+    size_t bytecode_size = 0;
+    char* bytecode = luau_compile(source.data(), source.size(), nullptr, &bytecode_size);
+
+    // perms
+    lua_newtable(L);
+    // uperms
+    lua_newtable(L);
+    lua_State* co = lua_newthread(L);
+    int load_result = luau_load(co, "=yielded", bytecode, bytecode_size, 0);
+    free(bytecode);
+    REQUIRE(load_result == 0);
+
+    REQUIRE(lua_resume(co, nullptr, 0) == LUA_YIELD);
+    REQUIRE(lua_gettop(co) == pending);
+
+    int persisted = eris_persist(L, 1, 3);
+    REQUIRE_MESSAGE(persisted == 0, lua_tostring(L, -1));
+    int unpersisted = eris_unpersist(L, 2, -1);
+    REQUIRE_MESSAGE(unpersisted == 0, lua_tostring(L, -1));
+
+    lua_State* loaded = lua_tothread(L, -1);
+    REQUIRE(loaded);
+    CHECK(lua_status(loaded) == LUA_YIELD);
+    REQUIRE(lua_gettop(loaded) == pending);
+    for (int i = 1; i <= pending; ++i)
+        CHECK(lua_tonumber(loaded, i) == 10.0 * i);
+}
+
 TEST_CASE("Ares truncated")
 {
     // A state cut short anywhere, or with bytes after its root object, is
@@ -1999,8 +2048,10 @@ TEST_CASE("Basic")
 
 TEST_CASE("Buffers")
 {
-    ScopedFastFlag bufferVectorLibrary{FFlag::DebugLuauBufferVectorLibrary, true};
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
+    ScopedFastFlag luauCompileNoOverflows{FFlag::LuauCompileNoOverflows, true};
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
 
     runConformance(
         "buffers.luau",
@@ -2023,8 +2074,11 @@ static void setupBufferCage(lua_State* L)
 TEST_CASE("BuffersWithCage")
 {
     ScopedFastFlag luauBufferCage{FFlag::LuauBufferCage, true};
-    ScopedFastFlag bufferVectorLibrary{FFlag::DebugLuauBufferVectorLibrary, true};
-    ScopedFastFlag bufferVectorFastcalls{FFlag::DebugLuauBufferVectorFastcalls, true};
+    ScopedFastFlag bufferVectorLibrary{FFlag::LuauBufferVectorLibrary, true};
+    ScopedFastFlag bufferVectorFastcalls{FFlag::LuauBufferVectorFastcalls, true};
+    // ServerLua: buffers.luau has INT_MIN offset cases that overflow without these
+    ScopedFastFlag luauCompileNoOverflows{FFlag::LuauCompileNoOverflows, true};
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
 
     BufferCage cage;
     bufferCage = &cage;
@@ -2035,15 +2089,45 @@ TEST_CASE("BuffersWithCage")
     state.reset();
     bufferCage = nullptr;
 }
+
+TEST_CASE("BufferCageFirstFitSplitsFreeRange")
+{
+    BufferCage cage;
+    REQUIRE(cage.base != nullptr);
+
+    size_t pageSize = cage.pageSize;
+    void* first = BufferCage::frealloc(&cage, nullptr, 0, 3 * pageSize, LUA_TBUFFER);
+    void* separator = BufferCage::frealloc(&cage, nullptr, 0, pageSize, LUA_TBUFFER);
+    void* second = BufferCage::frealloc(&cage, nullptr, 0, 2 * pageSize, LUA_TBUFFER);
+    void* barrier = BufferCage::frealloc(&cage, nullptr, 0, pageSize, LUA_TBUFFER);
+    REQUIRE(first != nullptr);
+    REQUIRE(separator != nullptr);
+    REQUIRE(second != nullptr);
+    REQUIRE(barrier != nullptr);
+
+    BufferCage::frealloc(&cage, first, 3 * pageSize, 0, LUA_TBUFFER);
+    BufferCage::frealloc(&cage, second, 2 * pageSize, 0, LUA_TBUFFER);
+
+    void* reused = BufferCage::frealloc(&cage, nullptr, 0, 2 * pageSize, LUA_TBUFFER);
+    CHECK(reused == first);
+
+    void* remainder = BufferCage::frealloc(&cage, nullptr, 0, pageSize, LUA_TBUFFER);
+    CHECK(remainder == static_cast<char*>(first) + 2 * pageSize);
+}
 #endif
 
 TEST_CASE("Math")
 {
+    ScopedFastFlag luauCodegenNoCondFallbacks{FFlag::LuauCodegenNoCondFallbacks, true};
+
     runConformance("math.luau");
 }
 
 TEST_CASE("Tables")
 {
+    ScopedFastFlag luauCompileNoOverflows{FFlag::LuauCompileNoOverflows, true};
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
+
     reallocSizeLimit = 0;
 
     runConformance(
@@ -2132,6 +2216,7 @@ TEST_CASE("StringInterp")
 static bool pmInterruptEnabled = false;
 static int pmYieldCount = 0;
 static bool pmTimingMode = false;
+static int pmErrorCheckCountdown = 0;
 static double pmLastTimestamp = 0;
 static double pmMaxDelta = 0;
 
@@ -2140,6 +2225,7 @@ TEST_CASE("StdlibYield")
     pmInterruptEnabled = false;
     pmYieldCount = 0;
     pmTimingMode = false;
+    pmErrorCheckCountdown = 0;
 
     runConformance("stdlib_yield.lua", [](lua_State* L) {
         lua_newtable(L);
@@ -2198,6 +2284,19 @@ TEST_CASE("StdlibYield")
         );
         lua_setglobal(L, "enable_check_interrupt");
 
+        // Stands in for the scheduler raising a time limit error mid-call:
+        // the nth YIELD_CHECK from now raises instead of yielding
+        lua_pushcfunction(
+            L,
+            [](lua_State* L) -> int
+            {
+                pmErrorCheckCountdown = luaL_checkinteger(L, 1);
+                return 0;
+            },
+            "error_on_check"
+        );
+        lua_setglobal(L, "error_on_check");
+
         lua_pushcfunction(
             L,
             [](lua_State* L) -> int
@@ -2255,6 +2354,8 @@ TEST_CASE("StdlibYield")
 
             if (gc != LUA_INTERRUPT_STDLIB)
                 return;
+            if (pmErrorCheckCountdown > 0 && --pmErrorCheckCountdown == 0)
+                luaL_error(L, "simulated time limit");
             if (!pmInterruptEnabled)
                 return;
             pmYieldCount++;
@@ -2311,7 +2412,6 @@ TEST_CASE("Attrib")
 // Exercises the runtime JIT inliner with constant folding
 TEST_CASE("JitInliner")
 {
-    ScopedFastFlag luauEmitCallFeedback{FFlag::LuauEmitCallFeedback, true};
     ScopedFastFlag luauBytecodeFold{FFlag::LuauBytecodeFold, true};
     ScopedFastFlag luauBytecodeSlotAlloc{FFlag::LuauBytecodeSlotAlloc, true};
     ScopedFastFlag debugLuauUserDefinedClasses{FFlag::DebugLuauUserDefinedClasses, true};
@@ -2446,8 +2546,6 @@ static void* blockableRealloc(void* ud, void* ptr, size_t osize, size_t nsize)
 
 TEST_CASE("GC")
 {
-    ScopedFastFlag luauLoadExplicitGcDisable{FFlag::LuauLoadExplicitGcDisable, true};
-
     runConformance(
         "gc.luau",
         [](lua_State* L)
@@ -2473,7 +2571,8 @@ TEST_CASE("GC")
 
 TEST_CASE("Bitwise")
 {
-    ScopedFastFlag luauCodegenA64BitlrotateSelf{FFlag::LuauCodegenA64BitlrotateSelf, true};
+    ScopedFastFlag luauCompileNoOverflows{FFlag::LuauCompileNoOverflows, true};
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
 
     runConformance("bitwise.luau");
 }
@@ -2501,7 +2600,7 @@ static void setupCoroutineHelpers(lua_State* L)
 
 TEST_CASE("Coroutine")
 {
-    ScopedFastFlag luauCoroutineFinally{FFlag::LuauCoroutineFinally, true};
+    ScopedFastFlag luauCoroWrapFinalizeClear{FFlag::LuauCoroWrapFinalizeClear, true};
 
     runConformance("coroutine.luau", setupCoroutineHelpers);
 }
@@ -2522,8 +2621,6 @@ static int runFinalizers(lua_State* L, bool toclose)
 
 TEST_CASE("CoroutineHost")
 {
-    ScopedFastFlag luauCoroutineFinally{FFlag::LuauCoroutineFinally, true};
-
     runConformance(
         "coroutinehost.luau",
         [](lua_State* L)
@@ -2861,7 +2958,6 @@ int pcallThenXCallContinuation(lua_State* L, int status)
 
 TEST_CASE("CYield")
 {
-    ScopedFastFlag luauPcallErrorContinuationReentry{FFlag::LuauPcallErrorContinuationReentry, true};
     runConformance(
         "cyield.luau",
         [](lua_State* L)
@@ -3061,8 +3157,6 @@ static void populateRTTI(lua_State* L, Luau::TypeId type)
 
 TEST_CASE("Types")
 {
-    ScopedFastFlag luauCoroutineFinallyAnalysis{FFlag::LuauCoroutineFinallyAnalysis, FFlag::LuauCoroutineFinally};
-
     runConformance(
         "types.luau",
         [](lua_State* L)
@@ -3089,6 +3183,9 @@ TEST_CASE("Types")
 
 TEST_CASE("DateTime")
 {
+    ScopedFastFlag luauCompileNoOverflows{FFlag::LuauCompileNoOverflows, true};
+    ScopedFastFlag luauNoOverflows{FFlag::LuauNoOverflows, true};
+
     runConformance("datetime.luau");
 }
 
@@ -3102,10 +3199,9 @@ TEST_CASE("LazyLoad")
     ScopedLazyLoad scopedLazyLoad;
 
     ScopedFastFlag sffs[] = {
-        {FFlag::LuauCoroutineFinally, true},
         {FFlag::DebugLuauUserDefinedClasses, true},
         {FFlag::DebugLuauUserDefinedClassesRuntime, true},
-        {FFlag::LuauEmitCallFeedback, true},
+        {FFlag::LuauCoroWrapFinalizeClear, true},
     };
 
     runConformance("lazyload.luau");
@@ -3268,12 +3364,15 @@ bool findLocal(lua_State* L, int level, const char* name)
 
 TEST_CASE("Debugger")
 {
-    ScopedFastFlag luauCoroutineFinally{FFlag::LuauCoroutineFinally, true};
+    ScopedFastFlag protectedErrorBeforeHandler{FFlag::LuauProtectedErrorBeforeHandler, true};
 
     static int breakhits = 0;
     static lua_State* interruptedthread = nullptr;
     static bool singlestep = false;
     static int stephits = 0;
+    static bool protectederror = false;
+    static int errorhits = 0;
+    static bool failnextprotectederror = false;
 
     bool lazy = false;
 
@@ -3296,6 +3395,9 @@ TEST_CASE("Debugger")
     breakhits = 0;
     interruptedthread = nullptr;
     stephits = 0;
+    protectederror = false;
+    errorhits = 0;
+    failnextprotectederror = false;
 
     lua_CompileOptions copts = defaultOptions();
     copts.debugLevel = 2;
@@ -3338,6 +3440,47 @@ TEST_CASE("Debugger")
                 interruptedthread = static_cast<lua_State*>(ar->userdata);
             };
 
+            cb->debugprotectederror = [](lua_State* L)
+            {
+                CHECK(lua_isyieldable(L));
+                errorhits++;
+                if (failnextprotectederror)
+                {
+                    failnextprotectederror = false;
+                    luaL_error(L, "debugger callback failed");
+                }
+                protectederror = true;
+                lua_break(L);
+            };
+
+            lua_pushcclosurek(
+                L,
+                [](lua_State* L) -> int
+                {
+                    failnextprotectederror = true;
+                    return 0;
+                },
+                "failnextdebugerror",
+                0,
+                nullptr
+            );
+            lua_setglobal(L, "failnextdebugerror");
+
+            lua_pushcclosurek(
+                L,
+                [](lua_State* L) -> int
+                {
+                    int count = luaL_checkinteger(L, 1);
+                    lua_pushinteger(L, errorhits);
+                    errorhits = count;
+                    return 1;
+                },
+                "errexchange",
+                0,
+                nullptr
+            );
+            lua_setglobal(L, "errexchange");
+
             // add breakpoint() function
             lua_pushcclosurek(
                 L,
@@ -3360,6 +3503,20 @@ TEST_CASE("Debugger")
         },
         [](lua_State* L) -> bool
         {
+            if (protectederror)
+            {
+                protectederror = false;
+
+                if (interruptedthread)
+                {
+                    CHECK(lua_resumeerror(interruptedthread, nullptr) == LUA_OK);
+                    interruptedthread = nullptr;
+                    return false;
+                }
+
+                return true;
+            }
+
             CHECK(breakhits % 2 == 1);
 
             if (breakhits == 1)
@@ -3462,7 +3619,7 @@ TEST_CASE("Debugger")
 
             return false;
         },
-        nullptr,
+        lua_newstate(limitedRealloc, nullptr),
         &copts,
         /* skipCodegen */ true
     ); // Native code doesn't support debugging yet
@@ -3683,11 +3840,8 @@ TEST_CASE("Reference")
     CHECK(dtorhits == 2);
 }
 
-TEST_CASE("NewUserdataOverflow")
+static int runNewUserdataOverflow(lua_State* L)
 {
-    StateRef globalState(luaL_newstate(), lua_close);
-    lua_State* L = globalState.get();
-
     lua_pushcfunction(
         L,
         [](lua_State* L1)
@@ -3701,7 +3855,34 @@ TEST_CASE("NewUserdataOverflow")
         nullptr
     );
 
-    CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    return lua_pcall(L, 0, 0, 0);
+}
+
+TEST_CASE("NewUserdataOverflow")
+{
+    ScopedFastFlag luauToobigErrorDetails{FFlag::LuauToobigErrorDetails, true};
+
+    StateRef globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+
+    CHECK(runNewUserdataOverflow(L) == LUA_ERRRUN);
+
+    const char* errStr = lua_tostring(L, -1);
+    REQUIRE(errStr != nullptr);
+
+    std::string_view err = errStr;
+    CHECK(err.find("memory allocation error: userdata too big (exceeds maximum of ") == 0);
+}
+
+// Remove with FFlagLuauToobigErrorDetails
+TEST_CASE("NewUserdataOverflowLegacyMessage")
+{
+    ScopedFastFlag luauToobigErrorDetails{FFlag::LuauToobigErrorDetails, false};
+
+    StateRef globalState(luaL_newstate(), lua_close);
+    lua_State* L = globalState.get();
+
+    CHECK(runNewUserdataOverflow(L) == LUA_ERRRUN);
     CHECK(strcmp(lua_tostring(L, -1), "memory allocation error: block too big") == 0);
 }
 
@@ -4515,13 +4696,13 @@ TEST_CASE("IfElseExpression")
 
 TEST_CASE("IfLocal")
 {
-    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}};
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalIfLocalSyntax, true}, {FFlag::LuauCompileTableFoldConditionLocals, true}};
     runConformance("iflocal.luau");
 }
 
 TEST_CASE("WhileLocal")
 {
-    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}};
+    ScopedFastFlag sffs[] = {{FFlag::LuauExperimentalWhileLocalSyntax, true}, {FFlag::LuauCompileTableFoldConditionLocals, true}};
     runConformance("whilelocal.luau");
 }
 
@@ -5248,6 +5429,33 @@ TEST_CASE("KillError")
 
         lua_pop(L, 1);
     }
+
+    // A kill raised by the protected error hook comes back from lua_resume as a
+    // status, like a kill raised anywhere else
+    {
+        ScopedFastFlag protectedErrorBeforeHandler{FFlag::LuauProtectedErrorBeforeHandler, true};
+
+        lua_callbacks(L)->interrupt = nullptr;
+
+        lua_State* T = lua_newthread(L);
+        lua_getglobal(T, "testpcallyield");
+
+        int status = lua_resume(T, nullptr, 0);
+        REQUIRE(status == LUA_YIELD);
+
+        lua_callbacks(L)->debugprotectederror = [](lua_State* L)
+        {
+            lua_killerror(L, "Script terminated in protected error hook");
+        };
+
+        status = LUA_OK;
+        CHECK_NOTHROW(status = lua_resume(T, nullptr, 0));
+        CHECK(status == LUA_ERRKILL);
+        CHECK(lua_status(T) == LUA_ERRKILL);
+
+        lua_callbacks(L)->debugprotectederror = nullptr;
+        lua_pop(L, 1);
+    }
 }
 
 TEST_CASE("UserdataApi")
@@ -5965,12 +6173,6 @@ TEST_CASE("SafeEnv")
 
 TEST_CASE("Native")
 {
-    ScopedFastFlag luauCodegenMarkUsed{FFlag::LuauCodegenMarkUsed, true};
-    ScopedFastFlag reloadLargeConstOffset{FFlag::LuauCodegenA64ReloadLargeConstOffset, true};
-    ScopedFastFlag luauCodegenDseTrackTagInvalidation{FFlag::LuauCodegenDseTrackTagInvalidation, true};
-    ScopedFastFlag luauCodegenCmpAnySideEffecting{FFlag::LuauCodegenCmpAnySideEffecting, true};
-    ScopedFastFlag luauCodegenFastcallAnalysisLimit{FFlag::LuauCodegenFastcallAnalysisLimit, true};
-
     // This tests requires code to run natively, otherwise all 'is_native' checks will fail
     if (!codegen || !luau_codegen_supported())
         return;
@@ -6111,6 +6313,189 @@ TEST_CASE("NativeUserdata")
     );
 }
 
+static const double kAtomicOpsCtxAddend = 1000.0; // checks that ctx reaches the callee
+
+// NOGC callees check they receive a thread of this VM
+static lua_State* atomicOpsMainThread = nullptr;
+
+static double atomicOpsNum(lua_State* L, void* ctx, void* self)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    const Vec2* v = static_cast<const Vec2*>(self);
+    return double(v->x) + *static_cast<const double*>(ctx);
+}
+
+static int atomicOpsInt(lua_State* L, void* ctx, void* self)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    return v->x > 0.0f ? 1 : 0;
+}
+
+static void atomicOpsVec(lua_State* L, void* ctx, void* self, float* out)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    out[0] = v->x;
+    out[1] = v->y;
+    out[2] = v->x + v->y;
+}
+
+static void atomicOpsBoxed(lua_State* L, void* ctx, void* self, void* outPayload)
+{
+    CHECK(lua_mainthread(L) == atomicOpsMainThread);
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    Vec2* out = static_cast<Vec2*>(outPayload);
+    out->x = v->x * 2.0f;
+    out->y = v->y * 2.0f;
+}
+
+static void atomicOpsGcStr(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)ctx;
+    (void)self;
+    lua_pushstring(L, "vec2!");
+    lua_replace(L, resultReg + 1);
+}
+
+static int atomicOpsGated(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)ctx;
+    const Vec2* v = static_cast<const Vec2*>(self);
+    lua_pushnumber(L, double(v->x));
+    lua_replace(L, resultReg + 1);
+    return 1;
+}
+
+static int atomicOpsGatedDenied(lua_State* L, void* ctx, void* self, int resultReg)
+{
+    (void)L;
+    (void)ctx;
+    (void)self;
+    (void)resultReg;
+    return 0;
+}
+
+static uint8_t atomicOpsBytecodeType(uint8_t type, const char* member, size_t memberLength)
+{
+    if (typeToUserdataIndex(type) != kUserdataVec2)
+        return LBC_TYPE_ANY;
+    if (compareMemberName(member, memberLength, "NoGcNum") || compareMemberName(member, memberLength, "GcGated"))
+        return LBC_TYPE_NUMBER;
+    if (compareMemberName(member, memberLength, "NoGcInt"))
+        return LBC_TYPE_BOOLEAN;
+    if (compareMemberName(member, memberLength, "NoGcVec"))
+        return LBC_TYPE_VECTOR;
+    if (compareMemberName(member, memberLength, "NoGcBoxed"))
+        return userdataIndexToType(kUserdataVec2);
+    if (compareMemberName(member, memberLength, "GcStr"))
+        return LBC_TYPE_STRING;
+    return LBC_TYPE_ANY;
+}
+
+static bool atomicOpsUserdataAccess(
+    Luau::CodeGen::IrBuilder& build,
+    uint8_t type,
+    const char* member,
+    size_t memberLength,
+    int resultReg,
+    int sourceReg,
+    int pcpos,
+    int directAccessSlot
+)
+{
+    using namespace Luau::CodeGen;
+    (void)type;
+    (void)directAccessSlot;
+
+    IrOp udata = build.inst(IrCmd::LOAD_POINTER, build.vmReg(sourceReg));
+    build.inst(IrCmd::CHECK_USERDATA_TAG, udata, build.constInt(kTagVec2), build.vmExit(pcpos));
+
+    const IrOp ctx = build.constInt64(reinterpret_cast<int64_t>(&kAtomicOpsCtxAddend));
+
+    if (compareMemberName(member, memberLength, "NoGcNum"))
+    {
+        IrOp v = build.inst(IrCmd::CALL_ATOMIC_NOGC_NUM, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsNum)), udata, build.undef(), ctx);
+        build.inst(IrCmd::STORE_DOUBLE, build.vmReg(resultReg), v);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TNUMBER));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcInt"))
+    {
+        IrOp v = build.inst(IrCmd::CALL_ATOMIC_NOGC_INT, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsInt)), udata, build.undef(), ctx);
+        build.inst(IrCmd::STORE_INT, build.vmReg(resultReg), v);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TBOOLEAN));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcVec"))
+    {
+        build.inst(IrCmd::CALL_ATOMIC_NOGC_VEC, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsVec)), udata, build.vmReg(resultReg), ctx);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TVECTOR));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "NoGcBoxed"))
+    {
+        build.inst(IrCmd::CHECK_GC);
+        IrOp out = build.inst(IrCmd::NEW_USERDATA, build.constInt(sizeof(Vec2)), build.constInt(kTagVec2));
+        build.inst(IrCmd::CALL_ATOMIC_NOGC_BOXED, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsBoxed)), udata, out, ctx);
+        build.inst(IrCmd::STORE_POINTER, build.vmReg(resultReg), out);
+        build.inst(IrCmd::STORE_TAG, build.vmReg(resultReg), build.constTag(LUA_TUSERDATA));
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "GcStr"))
+    {
+        build.inst(IrCmd::CALL_ATOMIC_GC, build.constInt64(reinterpret_cast<int64_t>(&atomicOpsGcStr)), udata, build.vmReg(resultReg), ctx);
+        return true;
+    }
+    if (compareMemberName(member, memberLength, "GcGated") || compareMemberName(member, memberLength, "GcGatedDenied"))
+    {
+        void* callee = compareMemberName(member, memberLength, "GcGated") ? reinterpret_cast<void*>(&atomicOpsGated)
+                                                                          : reinterpret_cast<void*>(&atomicOpsGatedDenied);
+        IrOp ok = build.inst(IrCmd::CALL_ATOMIC_GC_GATED, build.constInt64(reinterpret_cast<int64_t>(callee)), udata, build.vmReg(resultReg), ctx);
+        build.inst(IrCmd::CHECK_CMP_INT, ok, build.constInt(1), build.cond(IrCondition::Equal), build.vmExit(pcpos));
+        return true;
+    }
+
+    return false;
+}
+
+TEST_CASE("NativeAtomicCalls")
+{
+    // Test members have no metatable fallback, so they only work natively
+    if (!codegen || !luau_codegen_supported() || LUA_VECTOR_DOUBLE != 0)
+        return;
+
+    static const char* kAtomicOpsCompileTypes[] = {"vec2", "color", "mat3", "vertex", nullptr};
+
+    lua_CompileOptions copts = defaultOptions();
+    copts.userdataTypes = kAtomicOpsCompileTypes;
+
+    Luau::CodeGen::CompilationOptions nativeOpts = defaultCodegenOptions();
+    nativeOpts.hooks.userdataAccessBytecodeType = atomicOpsBytecodeType;
+    nativeOpts.hooks.userdataAccess = atomicOpsUserdataAccess;
+    nativeOpts.userdataTypes = kUserdataRunTypes;
+
+    runConformance(
+        "native_atomic_calls.luau",
+        [](lua_State* L)
+        {
+            atomicOpsMainThread = lua_mainthread(L);
+            Luau::CodeGen::setUserdataRemapper(L, kUserdataRunTypes, remapUserdataTypes);
+            setupVectorHelpers(L);
+            setupUserdataHelpers(L);
+            setupNativeHelpers(L);
+        },
+        nullptr,
+        nullptr,
+        &copts,
+        false,
+        &nativeOpts
+    );
+}
+
 static std::string getRecordedFastPathCounters(lua_State* L, const char* global)
 {
     struct Context
@@ -6203,7 +6588,6 @@ TEST_CASE("Promotion")
 {
     ScopedFastFlag luauRuntimeFeedback{FFlag::LuauRuntimeFeedback, true};
     ScopedFastFlag luauCodegenRuntimeFeedback{FFlag::LuauCodegenRuntimeFeedback, true};
-    ScopedFastFlag luauPromoteProto{FFlag::LuauPromoteProto, true};
 
     Luau::CodeGen::CompilationOptions nativeOpts = defaultCodegenOptions();
 
@@ -6228,10 +6612,7 @@ TEST_CASE("Promotion")
         nativeOpts.runtimeBuildResult =
             [](void* context, const Luau::CodeGen::CompilationResult& result, const struct Luau::CodeGen::CompilationStats& stats)
         {
-            printf("rebuild: status %s, %d proto(s) failed\n",
-                Luau::CodeGen::toString(result.result).c_str(),
-                int(result.protoFailures.size())
-            );
+            printf("rebuild: status %s, %d proto(s) failed\n", Luau::CodeGen::toString(result.result).c_str(), int(result.protoFailures.size()));
 
             printf(
                 "rebuild: bc %d bytes, native %d + %d bytes, meta %d bytes\n",
@@ -6380,6 +6761,9 @@ TEST_CASE("Promotion")
             lua_getglobal(L, test.test);
             lua_pushinteger(L, frame);
 
+            // These tests rely on precise moments where promotion happens, so GC trigger is disabled while running a case
+            lua_gc(L, LUA_GCSTOP, 0);
+
             int status = lua_pcall(L, 1, 0, 0);
             REQUIRE(status == LUA_OK);
 
@@ -6387,6 +6771,7 @@ TEST_CASE("Promotion")
             std::string counters = getRecordedFastPathCounters(L, test.function);
 
             // full GC cycle examines the functions and commits the rebuilds
+            lua_gc(L, LUA_GCRESTART, 0);
             lua_gc(L, LUA_GCCOLLECT, 0);
 
             const auto& expected = test.expectations[expectedIdx];
@@ -6445,7 +6830,6 @@ TEST_CASE("Classes")
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauUserDefinedClasses, true},
         {FFlag::DebugLuauUserDefinedClassesRuntime, true},
-        {FFlag::LuauEmitCallFeedback, true},
     };
 
     runConformance("classes.luau");
@@ -6792,7 +7176,6 @@ TEST_CASE("PromotionInstructionLimit")
 
     ScopedFastFlag luauRuntimeFeedback{FFlag::LuauRuntimeFeedback, true};
     ScopedFastFlag luauCodegenRuntimeFeedback{FFlag::LuauCodegenRuntimeFeedback, true};
-    ScopedFastFlag luauPromoteProto{FFlag::LuauPromoteProto, true};
     ScopedFastInt codegenHeuristicsInstructionLimit{FInt::CodegenHeuristicsInstructionLimit, 100};
 
     const char* source = R"(
@@ -7096,7 +7479,6 @@ TEST_CASE("ClassInheritanceRepeatedCallMemberOffsetCorruption")
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauUserDefinedClasses, true},
         {FFlag::DebugLuauUserDefinedClassesRuntime, true},
-        {FFlag::LuauEmitCallFeedback, true},
     };
 
     StateRef globalState(luaL_newstate(), lua_close);
@@ -7131,8 +7513,6 @@ TEST_CASE("ClassInheritanceRepeatedCallMemberOffsetCorruption")
 
 TEST_CASE("SandboxFreezesVectorMetatable")
 {
-    ScopedFastFlag freezeVectorMetatable{FFlag::LuauSandboxFreezesVectorMetatable, true};
-
     StateRef globalState(luaL_newstate(), lua_close);
     lua_State* L = globalState.get();
 
@@ -7152,25 +7532,9 @@ TEST_CASE("SandboxFreezesVectorMetatable")
     CHECK(lua_getreadonly(L, -1));
 }
 
-TEST_CASE("JitInlinerLongJump")
+static double runJitInlinerLongJump(const std::string& source)
 {
-    ScopedFastFlag luauEmitCallFeedback{FFlag::LuauEmitCallFeedback, true};
-
-    std::string source;
-    source += "local function target(x) return x + 1 end\n";
-    source += "local function caller(c, n)\n";
-    source += "  if c then\n";
-
-    for (int i = 0; i < 40000; i++)
-        source += "    n = n + 1\n";
-
-    source += "  end\n";
-    source += "  local r = target(n)\n";
-    source += "  return r\n";
-    source += "end\n";
-    source += "local s = 0\n";
-    source += "for i = 1, 1000 do s = s + caller(false, i) end\n";
-    source += "return s\n";
+    ScopedFastFlag longJumpParse{FFlag::LuauBytecodeLongJumpParse, true};
 
     bool wasEnabled = jitInliner;
     jitInliner = true;
@@ -7191,14 +7555,44 @@ TEST_CASE("JitInlinerLongJump")
     int result = luau_load(L, "=JitInlinerLongJump", bytecode, bytecodeSize, 0);
     free(bytecode);
 
-    REQUIRE(result == 0);
-
-    int status = lua_resume(L, nullptr, 0);
-    REQUIRE(status == 0);
-
-    CHECK(lua_tonumber(L, -1) == 501500);
-
     jitInliner = wasEnabled;
+
+    REQUIRE(result == 0);
+    REQUIRE(lua_resume(L, nullptr, 0) == 0);
+    return lua_tonumber(L, -1);
+}
+
+static std::string repeatLine(const char* line, int count)
+{
+    std::string result;
+    for (int i = 0; i < count; i++)
+        result += line;
+    return result;
+}
+
+TEST_CASE("JitInlinerLongJump")
+{
+    const std::string header = "local function target(x) return x + 1 end\n"
+                               "local function caller(f, n, c)\n";
+    const std::string footer = "  for j = 1, 32 do n = f(n) end\n"
+                               "  return n\n"
+                               "end\n"
+                               "local s = 0\n"
+                               "for i = 1, 1000 do s = s + caller(target, i, i % 100 == 0) end\n"
+                               "return s\n";
+    const std::string body = repeatLine("    n = n + 1\n", 40000);
+    // sum of i, plus 32 target calls each, plus the long body on 10 of the 1000 calls
+    const double expected = 500500 + 1000 * 32 + 10 * 40000;
+
+    CHECK(runJitInlinerLongJump(header + "  if c then\n" + body + "  end\n" + footer) == expected);
+
+    CHECK(runJitInlinerLongJump(header + "  while c do\n" + body + "    c = false\n  end\n" + footer) == expected);
+
+    CHECK(runJitInlinerLongJump(header + "  if n % 2 == 0 then n = n + 1 end\n  if c then\n" + body + "  end\n" + footer) == expected + 500);
+
+    CHECK(runJitInlinerLongJump(header + "  for j = 1, c and 1 or 0 do\n" + body + "  end\n" + footer) == expected);
+
+    CHECK(runJitInlinerLongJump(header + "  for _ in ipairs(c and {1} or {}) do\n" + body + "  end\n" + footer) == expected);
 }
 
 TEST_SUITE_END();

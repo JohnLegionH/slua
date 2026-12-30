@@ -1,6 +1,8 @@
-// Standalone analogue of indra's lscriptharness.cpp: runs one script through
+// Standalone analogue of indra's lscriptharness.cpp: runs scripts through
 // the full Executor stack (memory limiting, quanta preemption, punishment) so
-// scheduling overhead that a bare REPL never exercises can be measured.
+// scheduling overhead that a bare REPL never exercises can be measured. This
+// file is the command line, how scripts get compiled and the manager's VM;
+// the scheduler that runs the scripts is Luau/Harness.h.
 #include "lua.h"
 #include "lualib.h"
 #include "luacode.h"
@@ -12,6 +14,8 @@
 #include "Luau/Executor.h"
 #include "Luau/FileUtils.h"
 #include "Luau/Flags.h"
+#include "Luau/Harness.h"
+#include "Luau/ReplRequirer.h"
 #include "Luau/Script.h"
 #include "Luau/LSLCompiler.h"
 
@@ -19,68 +23,76 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 
 using namespace Luau::Executor;
 
-
-static int harness_sleep(lua_State* L)
-{
-    double duration = luaL_checknumber(L, 1);
-    Script* script = Script::fromLuaState(L);
-    if (script != nullptr && duration > 0.0)
-    {
-        script->setSleep(script->getSleep() + (float)duration);
-    }
-    return 0;
-}
-
-static int harness_getusedmemory(lua_State* L)
-{
-    Script* script = Script::fromLuaState(L);
-    luaSL_pushnativeinteger(L, script != nullptr ? script->getUsedMemory() : 0);
-    return 1;
-}
-
-static int harness_getfreememory(lua_State* L)
-{
-    Script* script = Script::fromLuaState(L);
-    luaSL_pushnativeinteger(L, script != nullptr ? script->getMemoryLimit() - script->getUsedMemory() : 0);
-    return 1;
-}
-
-static void set_ll_function(lua_State* L, const char* table, const char* name, lua_CFunction fn)
-{
-    lua_getglobal(L, table);
-    if (lua_istable(L, -1))
-    {
-        lua_pushcfunction(L, fn, name);
-        lua_rawsetfield(L, -2, name);
-    }
-    lua_pop(L, 1);
-}
-
-static void populate_environment(IEnvironment& environment, lua_State* L)
-{
-    luaSL_set_constant_globals(L);
-
-    for (const char* table : {"ll", "llcompat"})
-    {
-        set_ll_function(L, table, "Sleep", harness_sleep);
-        set_ll_function(L, table, "GetUsedMemory", harness_getusedmemory);
-        set_ll_function(L, table, "GetFreeMemory", harness_getfreememory);
-    }
-
-    // Pull in the test-lib helpers (StringLength, GetSubString, OwnerSay, ...).
-    luaopen_ll(L, true);
-    lua_pop(L, 1);
-}
-
 // Script-visible wall clock backing os.clock() and the timer managers
 static double script_clock(lua_State* L)
 {
     return lua_clock();
+}
+
+// How the harness compiles SLua, sandboxed scripts and the manager alike
+static Luau::CompileOptions compile_options(int optimization_level)
+{
+    Luau::CompileOptions copts = {};
+    copts.optimizationLevel = optimization_level;
+    copts.debugLevel = 1;
+    copts.typeInfoLevel = 1;
+    copts.libraryMemberConstantCb = &luauSL_lookup_constant_cb;
+    return copts;
+}
+
+// Compiles the file at `path` into an asset, as LSL when the path says so.
+// False with `error` holding the whole message to print.
+static bool compile_asset(const char* path, int optimization_level, std::string& asset, std::string& error)
+{
+    std::optional<std::string> source = readFile(path);
+    if (!source)
+    {
+        error = std::string("Error: Could not open ") + path;
+        return false;
+    }
+
+    // Only picks which compiler to run; everything downstream reads the flavor
+    // off the asset header instead.
+    const bool is_lsl = strstr(path, ".lsl") != nullptr;
+    const uint32_t api_version = 0;
+    // What a host would have stored: the header, then the bytecode. A failed
+    // compile throws instead, so nothing that isn't an asset reaches the engine.
+    try
+    {
+        if (is_lsl)
+        {
+            asset = compileLSLAssetOrThrow(*source, api_version);
+        }
+        else
+        {
+            asset = Luau::compileAssetOrThrow(*source, api_version, compile_options(optimization_level));
+        }
+    }
+    catch (Luau::ParseErrors& e)
+    {
+        error = "Compile error:";
+        for (const Luau::ParseError& parse_error : e.getErrors())
+            error += "\n" + std::to_string(parse_error.getLocation().begin.line + 1) + ": " + parse_error.what();
+        return false;
+    }
+    catch (Luau::CompileError& e)
+    {
+        error = "Compile error:\n" + std::to_string(e.getLocation().begin.line + 1) + ": " + e.what();
+        return false;
+    }
+    return true;
+}
+
+// The harness's assets are files. `ctx` is the optimization level.
+static bool compile_asset_provider(void* ctx, const char* name, std::string& asset, std::string& error)
+{
+    return compile_asset(name, *static_cast<const int*>(ctx), asset, error);
 }
 
 static void log_to_stderr(LogLevel level, const char* source, const char* message)
@@ -89,228 +101,238 @@ static void log_to_stderr(LogLevel level, const char* source, const char* messag
     fprintf(stderr, "[%s] %s: %s\n", level_names[(int)level], source, message);
 }
 
-// Drives the script through run windows until it completes, faults, or
-// refuses, following the sim's driver: finish whatever is in flight, run a
-// pending state_exit, commit the state change, run state_entry.
-static RunResult run_to_completion(Script& script, double quanta, double& accum_sleep, size_t& slices)
+// Where the engine's log lines go during a manager run: to the manager, with
+// the events its stepping calls return.
+static Harness* log_harness = nullptr;
+
+static void log_to_harness(LogLevel level, const char* source, const char* message)
 {
-    RunResult result;
-    for (;;)
-    {
-        // Fake the sleep, just collect it so we know the accumulated
-        // sleep across the entire script run.
-        if (script.getSleep() > 0.0f)
-        {
-            accum_sleep += script.getSleep();
-            script.setSleep(0.0f);
-        }
-
-        int event = Luau::LSLEvent::None;
-        if (!script.isHandlerActive())
-        {
-            // The engine only pends state_exit when the departing state handles it
-            if (script.isStateChangePending() && !(script.getCurrentEvents() & Luau::LSLEventBit::StateExit))
-                script.nextState();
-
-            if (script.getCurrentEvents() & Luau::LSLEventBit::StateExit)
-                event = Luau::LSLEvent::StateExit;
-            else if (script.getCurrentEvents() & Luau::LSLEventBit::StateEntry)
-                event = Luau::LSLEvent::StateEntry;
-            else
-                break;
-
-            // A state without the handler just drops the event
-            const uint64_t event_bit = Luau::lslEventBit(event);
-            if (!(script.getEventHandlers() & event_bit))
-            {
-                script.setCurrentEvents(script.getCurrentEvents() & ~event_bit);
-                continue;
-            }
-        }
-
-        {
-            RunWindow window(script, quanta);
-            if (event != Luau::LSLEvent::None)
-                result = script.callEventHandler(event, nullptr);
-            else
-                result = script.resumeEventHandler();
-        }
-        ++slices;
-
-        if (result.status != HandlerRunStatus::Preempted && result.status != HandlerRunStatus::Ok && result.status != HandlerRunStatus::StateChange)
-            break;
-    }
-
-    // Bank sleep the final slice left behind
-    if (script.getSleep() > 0.0f)
-        accum_sleep += script.getSleep();
-
-    return result;
+    if (log_harness != nullptr)
+        log_harness->addLog(level, source, message);
+    else
+        log_to_stderr(level, source, message);
 }
 
-// Prints why a run stopped early, for the statuses that mean the script is
-// done for good. Returns the process exit code.
-static int report_failure(Script& script, const RunResult& result)
+// The VM a manager script runs in, with the harness as its `sim` global
+struct ManagerVM
 {
-    if (result.status == HandlerRunStatus::Fault)
+    ~ManagerVM()
     {
-        auto& fault_str = script.getExtendedFaultString().empty() ? script.getFaultString() : script.getExtendedFaultString();
-        fprintf(stderr, "Fault: %s\n", fault_str.c_str());
-        return 1;
+        // The harness lets go of the VM on its way out, so it goes first
+        harness.reset();
+        if (L != nullptr)
+            lua_close(L);
     }
-    if (result.status == HandlerRunStatus::Refused)
-    {
-        fprintf(stderr, "Error: engine refused to run the handler\n");
-        return 1;
-    }
-    return 0;
-}
 
-static void print_watchdog_stats(const IProvisioner& provisioner)
-{
-    // Resident never fires or wakes, so this only shows for the deadline installers
-    WatchdogStats wd_stats = provisioner.getWatchdogStats();
-    if (wd_stats.fires == 0 && wd_stats.wakes == 0)
-        return;
-
-    double avg = wd_stats.fires > 0 ? wd_stats.latenessSum / (double)wd_stats.fires : 0.0;
-    fprintf(
-        stderr,
-        "Watchdog lead: %.1f usecs, wakes: %llu, fires: %llu, late fires: %llu, lateness usecs min/avg/max: %.1f/%.1f/%.1f\n",
-        wd_stats.fireLead * 1e6,
-        (unsigned long long)wd_stats.wakes,
-        (unsigned long long)wd_stats.fires,
-        (unsigned long long)wd_stats.lateFires,
-        wd_stats.latenessMin * 1e6,
-        avg * 1e6,
-        wd_stats.latenessMax * 1e6
-    );
-}
-
-struct WindowTiming
-{
-    // Windows actually run, short of the request only when the body bailed
-    size_t completed = 0;
-    double total = 0.0;
-    double min = 0.0;
-    double max = 0.0;
+    lua_SLRuntimeState runtime;
+    lua_State* L = nullptr;
+    std::unique_ptr<Harness> harness;
 };
 
-// Runs `body` `count` times, timing each. The body returns false to stop.
-template<typename Body>
-static WindowTiming time_windows(size_t count, Body&& body)
+static void open_manager_vm(ManagerVM& vm, const HarnessOptions& options)
 {
-    WindowTiming timing;
-    double phase_start = lua_clock();
-    for (size_t i = 0; i < count; ++i)
-    {
-        double window_start = lua_clock();
-        bool keep_going = body();
-        double window_time = lua_clock() - window_start;
+    lua_State* L = luaL_newstate();
+    vm.L = L;
 
-        ++timing.completed;
-        if (i == 0 || window_time < timing.min)
-            timing.min = window_time;
-        if (window_time > timing.max)
-            timing.max = window_time;
-        if (!keep_going)
-            break;
-    }
-    timing.total = lua_clock() - phase_start;
-    return timing;
+    // Same recipe as the REPL's SLua mode
+    luaL_openlibs(L);
+    vm.runtime.slIdentifier = LUA_SL_IDENTIFIER;
+    lua_setthreaddata(L, &vm.runtime);
+    lua_callbacks(L)->userthread = luaSL_propagatethreaddata;
+    luaopen_sl(L, true);
+    luaopen_ll(L, true);
+    lua_pop(L, 1);
+    luaSL_set_constant_globals(L);
+
+    vm.harness = std::make_unique<Harness>(L, options);
+    vm.harness->push(L);
+    lua_setglobal(L, "sim");
+
+    // The REPL's require(), for the manager only. The requirer is only known
+    // to require() by address, so the registry keeps it alive.
+    void* requirer = lua_newuserdatadtor(L, sizeof(ReplRequirer), [](lua_State*, void* ptr) {
+        static_cast<ReplRequirer*>(ptr)->~ReplRequirer();
+    });
+    new (requirer) ReplRequirer{
+        []() {
+            return compile_options(1);
+        },
+        []() {
+            return false;
+        },
+        []() {
+            return false;
+        },
+        [](lua_State*, int) {},
+        []() {
+            return false;
+        },
+        [](lua_State*, int) {},
+    };
+    lua_ref(L, -1);
+    lua_pop(L, 1);
+    luaopen_require(L, requireConfigInit, requirer);
+
+    luaL_sandbox(L);
 }
 
-static void print_window_timing(const char* label, const WindowTiming& timing)
+// Runs `source` as a main chunk on a thread of its own, passing it `arg` if
+// there is one. Returns the thread, the chunk's results on its stack, or null
+// once it has printed what went wrong.
+static lua_State* run_manager_chunk(lua_State* GL, const char* chunkname, const std::string& source, const char* arg)
 {
-    double avg = timing.completed > 0 ? timing.total / (double)timing.completed : 0.0;
-    fprintf(
-        stderr,
-        "%s windows: %zu, total %.3fs, per window usecs avg/min/max: %.3f/%.1f/%.1f\n",
-        label,
-        timing.completed,
-        timing.total,
-        avg * 1e6,
-        timing.min * 1e6,
-        timing.max * 1e6
-    );
-}
+    std::string bytecode = Luau::compile(source, compile_options(1));
 
-// Opens and closes `count` windows twice over: once empty, so the installer
-// and GC bookkeeping are all that's measured, then once dispatching a
-// handler each time. The difference is the Lua dispatch cost.
-static int run_window_bench(Script& script, double quanta, size_t count)
-{
-    WindowTiming empty = time_windows(count, [&]() {
-        RunWindow window(script, quanta);
-        return true;
-    });
-    print_window_timing("Empty", empty);
+    lua_State* L = lua_newthread(GL);
+    luaL_sandboxthread(L);
 
-    // A deadline install can land at the first safepoint when the fire lead
-    // exceeds the quanta, so a preempted handler is resumed in the next window
-    // rather than treated as a failure.
-    bool resuming = false;
-    RunResult result;
-    WindowTiming handler = time_windows(count, [&]() {
-        RunWindow window(script, quanta);
-        if (resuming)
-            result = script.resumeEventHandler();
-        else
-            result = script.callEventHandler(Luau::LSLEvent::MovingStart, nullptr);
-        resuming = result.status == HandlerRunStatus::Preempted;
-        return resuming || result.status == HandlerRunStatus::Ok;
-    });
-    print_window_timing("Handler", handler);
-
-    // The script can't be torn down with a handler still staged
-    while (resuming)
+    int status = luau_load(L, chunkname, bytecode.data(), bytecode.size(), 0);
+    if (status == 0)
     {
-        RunWindow window(script, quanta);
-        result = script.resumeEventHandler();
-        resuming = result.status == HandlerRunStatus::Preempted;
+        int nargs = 0;
+        if (arg != nullptr)
+        {
+            lua_pushstring(L, arg);
+            nargs = 1;
+        }
+        status = lua_resume(L, nullptr, nargs);
     }
 
-    // A missing handler is fine for a normal run, but here it means the
-    // user's script has nothing to dispatch.
-    if (result.status == HandlerRunStatus::NotRun)
+    if (status == LUA_OK)
+        return L;
+
+    if (status == LUA_YIELD || status == LUA_BREAK)
     {
-        fprintf(stderr, "Error: script has no moving_start handler to benchmark\n");
+        fprintf(stderr, "Manager error: the manager script yielded at its top level\n");
+        return nullptr;
+    }
+
+    const char* message = lua_tostring(L, -1);
+    fprintf(stderr, "Manager error: %s\n%s", message ? message : "unknown error", lua_debugtrace(L));
+    return nullptr;
+}
+
+// Runs the manager script at `path` to completion. Returns the process exit code.
+static int run_manager(const char* path, const HarnessOptions& options)
+{
+    std::optional<std::string> source = readFile(path);
+    if (!source)
+    {
+        fprintf(stderr, "Error: Could not open %s\n", path);
         return 1;
     }
-    return report_failure(script, result);
+
+    ManagerVM vm;
+    open_manager_vm(vm, options);
+
+    log_harness = vm.harness.get();
+
+    std::string chunkname = std::string("@") + path;
+    bool ok = run_manager_chunk(vm.L, chunkname.c_str(), *source, nullptr) != nullptr;
+
+    log_harness = nullptr;
+    // Whatever no stepping call was left to hand over
+    static const char* level_names[] = {"debug", "info", "warn", "error"};
+    for (const HarnessLogEntry& entry : vm.harness->takeLogEntries())
+        fprintf(stderr, "[%s] %s: %s\n", level_names[(int)entry.level], entry.source.c_str(), entry.message.c_str());
+
+    return ok ? 0 : 1;
+}
+
+// Single-script mode is a manager too: runs the script it is handed until
+// there is nothing left for it to do, counting its sleeps up rather than
+// waiting them out. Returns the runtime, the sleep, the time slices and the
+// fault if there was one, or nil and why the script couldn't be started.
+static const char* kSingleScriptManager = R"(
+local path = ...
+
+local slept = 0
+local overrides = {
+    Sleep = function(script, seconds)
+        slept += seconds
+    end,
+}
+
+local spawned, script = pcall(sim.spawn, sim, path, { overrides = overrides })
+if not spawned then
+    return nil, script
+end
+
+local start = sim:time()
+local fault = nil
+local idle = false
+while not idle do
+    local events
+    idle, events = sim:run_until_idle(0.25)
+    for _, event in events do
+        if event.type == "output" then
+            print(event.text)
+        elseif event.type == "fault" then
+            fault = event.text
+        end
+    end
+end
+
+return sim:time() - start, slept, script:stats().slices, fault
+)";
+
+// Runs the one script at `path` until it has nothing left to do. Returns the
+// process exit code.
+static int run_script(const char* path, const HarnessOptions& options)
+{
+    ManagerVM vm;
+    open_manager_vm(vm, options);
+
+    lua_State* L = run_manager_chunk(vm.L, "=harness", kSingleScriptManager, path);
+    if (L == nullptr)
+        return 1;
+    if (lua_isnil(L, 1))
+    {
+        const char* error = lua_tostring(L, 2);
+        fprintf(stderr, "%s\n", error ? error : "Error: failed to start the script");
+        return 1;
+    }
+
+    const char* fault = lua_tostring(L, 4);
+    if (fault != nullptr)
+        fprintf(stderr, "Fault: %s\n", fault);
+    fprintf(
+        stderr,
+        "Runtime: %f, Accum. Sleep: %f, Time Slices: %llu\n",
+        lua_tonumber(L, 1),
+        lua_tonumber(L, 2),
+        (unsigned long long)lua_tonumber(L, 3)
+    );
+
+    return fault != nullptr ? 1 : 0;
 }
 
 static void displayHelp(const char* argv0)
 {
     printf("Usage: %s [options] script\n", argv0);
+    printf("       %s [options] --manager=<manager script>\n", argv0);
     printf("\n");
     printf("Simple script harness that implements script-preemption and memory limits,\n");
     printf("most useful for benchmarking and such..\n");
     printf("\n");
     printf("Options:\n");
+    printf("  --manager=<file>: run an unsandboxed manager script that spawns sandboxed\n"
+           "                 scripts through its `sim` global, posts events to them and\n"
+           "                 steps the scheduler. Exits non-zero if the manager errors.\n"
+           "                 Only the manager can require() other files.\n");
     printf("  --quanta=<usecs>: time slice per run window (default 200)\n");
-    printf("  --window-bench=<n>: after the script completes, open and close n run\n"
-           "                 windows, empty and then dispatching its moving_start handler,\n"
-           "                 to measure the per-window overhead\n");
-    printf("  --fire-lead=<usecs>: how early the threaded or signal installer puts the\n"
-           "                 interrupt handler in ahead of the deadline (default: per policy)\n");
     printf("  -O<n>: compile with optimization level n (default 1)\n");
     printf("  --fflags=<list>: comma-separated fast flag settings (name=true/false),\n");
     printf("  --use-lua-clock: Use lua_clock() instead of a specialized quanta timer\n");
-    printf("  --interrupt=<resident|threaded|signal>: keep the interrupt handler resident,\n"
-           "                 have the watchdog thread install it at the deadline, or have a\n"
-           "                 POSIX timer signal install it (Linux only)\n");
 }
 
 int main(int argc, char** argv)
 {
     const char* script_path = nullptr;
+    const char* manager_path = nullptr;
     double quanta_usec = 200.0;
-    double fire_lead_usec = 0.0;
-    size_t window_bench = 0;
     bool use_lua_clock = false;
     int optimization_level = 1;
-    InterruptInstallPolicy interrupt_policy = InterruptInstallPolicy::Default;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -328,49 +350,13 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
-        else if (strncmp(argv[i], "--fire-lead=", 12) == 0)
+        else if (strncmp(argv[i], "--manager=", 10) == 0)
         {
-            fire_lead_usec = atof(argv[i] + 12);
-            if (fire_lead_usec <= 0.0)
-            {
-                fprintf(stderr, "Error: --fire-lead must be a positive number of usecs.\n");
-                return 1;
-            }
-        }
-        else if (strncmp(argv[i], "--window-bench=", 15) == 0)
-        {
-            long long count = atoll(argv[i] + 15);
-            if (count <= 0)
-            {
-                fprintf(stderr, "Error: --window-bench must be a positive number of windows.\n");
-                return 1;
-            }
-            window_bench = (size_t)count;
+            manager_path = argv[i] + 10;
         }
         else if (strncmp(argv[i], "--fflags=", 9) == 0)
         {
             setLuauFlags(argv[i] + 9);
-        }
-        else if (strncmp(argv[i], "--interrupt=", 12) == 0)
-        {
-            const char* value = argv[i] + 12;
-            if (strcmp(value, "resident") == 0)
-            {
-                interrupt_policy = InterruptInstallPolicy::Resident;
-            }
-            else if (strcmp(value, "threaded") == 0)
-            {
-                interrupt_policy = InterruptInstallPolicy::Threaded;
-            }
-            else if (strcmp(value, "signal") == 0)
-            {
-                interrupt_policy = InterruptInstallPolicy::Signal;
-            }
-            else
-            {
-                fprintf(stderr, "Error: invalid --interrupt value.\n");
-                return 1;
-            }
         }
         else if (strcmp(argv[i], "--use-lua-clock") == 0)
         {
@@ -404,114 +390,34 @@ int main(int argc, char** argv)
         }
     }
 
-    if (script_path == nullptr)
+    if ((script_path == nullptr) == (manager_path == nullptr))
     {
+        if (script_path != nullptr)
+            fprintf(stderr, "Error: --manager spawns its own scripts, no script path may be given with it.\n\n");
         displayHelp(argv[0]);
         return 1;
     }
-
     Luau::setRequiredSLuaFlags();
     luauSL_init_global_builtins(nullptr);
-    Luau::Executor::logCallback() = log_to_stderr;
-
-    std::optional<std::string> source = readFile(script_path);
-    if (!source)
-    {
-        fprintf(stderr, "Error: Could not open %s\n", script_path);
+    Luau::Executor::logCallback() = log_to_harness;
+    // Says which assert it was before the trap takes the process down
+    Luau::assertHandler() = [](const char* expression, const char* file, int line, const char* function) -> int {
+        fprintf(stderr, "ASSERTION FAILED: %s, %s:%d (%s)\n", expression, file, line, function);
         return 1;
-    }
+    };
 
-    // Only picks which compiler to run; everything downstream reads the flavor
-    // off the asset header instead.
-    const bool compile_as_lsl = strstr(script_path, ".lsl") != nullptr;
-    const uint32_t api_version = 0;
-    // What a host would have stored: the header, then the bytecode. A failed
-    // compile throws instead, so nothing that isn't an asset reaches the engine.
-    std::string asset;
-    try
-    {
-        if (compile_as_lsl)
-        {
-            asset = compileLSLAssetOrThrow(*source, api_version);
-        }
-        else
-        {
-            Luau::CompileOptions copts = {};
-            copts.optimizationLevel = optimization_level;
-            copts.debugLevel = 1;
-            copts.typeInfoLevel = 1;
-            copts.libraryMemberConstantCb = &luauSL_lookup_constant_cb;
-            asset = Luau::compileAssetOrThrow(*source, api_version, copts);
-        }
-    }
-    catch (Luau::ParseErrors& e)
-    {
-        fprintf(stderr, "Compile error:\n");
-        for (const Luau::ParseError& error : e.getErrors())
-            fprintf(stderr, "%d: %s\n", error.getLocation().begin.line + 1, error.what());
-        return 1;
-    }
-    catch (Luau::CompileError& e)
-    {
-        fprintf(stderr, "Compile error:\n%d: %s\n", e.getLocation().begin.line + 1, e.what());
-        return 1;
-    }
-
-    HostCallbacks callbacks;
-    callbacks.clockProvider = script_clock;
-    callbacks.populateEnvironment = populate_environment;
-    callbacks.interruptInstallPolicy = interrupt_policy;
-    callbacks.interruptFireLead = fire_lead_usec * 1e-6;
+    HarnessOptions options;
+    options.callbacks.clockProvider = script_clock;
     if (use_lua_clock)
     {
         // Leaving this null uses a platform-optimized quanta clock provider
-        callbacks.quantaClockProvider = lua_clock;
+        options.callbacks.quantaClockProvider = lua_clock;
     }
+    options.quanta = quanta_usec * 1e-6;
+    options.assetProvider = compile_asset_provider;
+    options.assetContext = &optimization_level;
 
-    Provisioner<> provisioner(callbacks);
-
-    ImageConfig image_config;
-    image_config.asset = asset.data();
-    image_config.assetSize = asset.size();
-    image_config.name = script_path;
-
-    // Built stepwise rather than through provisionScript() so load errors can
-    // be printed.
-    std::shared_ptr<IImage> image = provisioner.buildImage(provisioner.createEnvironment(compile_as_lsl, api_version), image_config);
-    if (image == nullptr || !image->isValid())
-    {
-        fprintf(stderr, "Load error:\n%s\n", image != nullptr ? image->getError().c_str() : "image build refused");
-        return 1;
-    }
-
-    ScriptConfig script_config;
-    script_config.scriptId = script_path;
-    std::shared_ptr<Script> script = provisioner.instantiateScript(image, script_config);
-    if (script == nullptr)
-    {
-        fprintf(stderr, "Error: failed to instantiate script\n");
-        return 1;
-    }
-
-    // Stages the main function (LSL's constructor) as the first handler
-    if (!script->loadDefaultState())
-    {
-        fprintf(stderr, "Load error: %s\n", script->getExtendedFaultString().empty() ? script->getFaultString().c_str() : script->getExtendedFaultString().c_str());
-        return 1;
-    }
-
-    double quanta = quanta_usec * 1e-6;
-    double accum_sleep = 0.0;
-    size_t slices = 0;
-    double start = lua_clock();
-    RunResult result = run_to_completion(*script, quanta, accum_sleep, slices);
-    double runtime = lua_clock() - start;
-    fprintf(stderr, "Runtime: %f, Accum. Sleep: %f, Time Slices: %zu\n", runtime, accum_sleep, slices);
-
-    int exit_code = report_failure(*script, result);
-    if (exit_code == 0 && window_bench > 0)
-        exit_code = run_window_bench(*script, quanta, window_bench);
-
-    print_watchdog_stats(provisioner);
-    return exit_code;
+    if (manager_path != nullptr)
+        return run_manager(manager_path, options);
+    return run_script(script_path, options);
 }

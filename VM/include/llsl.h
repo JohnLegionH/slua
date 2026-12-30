@@ -2,19 +2,10 @@
 
 #include <cstdint>
 
-// Must match lscript's definition!
-enum class LSLIType : uint8_t {
-    LST_NULL          = 0,
-    LST_INTEGER       = 1,
-    LST_FLOATINGPOINT = 2,
-    LST_STRING        = 3,
-    LST_KEY           = 4,
-    LST_VECTOR        = 5,
-    LST_QUATERNION    = 6,
-    LST_LIST          = 7,
-    LST_ERROR         = 8,   // special value so processing can continue without throwing bogus errors
-    LST_MAX           = 9,
-};
+#include "Luau/LSLBuiltins.h"
+
+// Defined once, in LSLBuiltins.h
+using Luau::LSLIType;
 
 enum class YieldableStatus : uint8_t {
     OK = 0,
@@ -99,11 +90,16 @@ typedef struct lua_LLTimers {
 
 LUA_API int luaSL_pushuuidlstring(lua_State *L, const char *str, size_t len);
 LUA_API int luaSL_pushuuidstring(lua_State *L, const char *str);
+// Reads a string as leniently as touuid() does: any case, the 35-character
+// format, and "" for NULL_KEY. Pushes nothing and returns 0 if it isn't a UUID.
+LUA_API int luaSL_trypushuuidlstring(lua_State *L, const char *str, size_t len);
 LUA_API int luaSL_pushuuidbytes(lua_State *L, const uint8_t *bytes);
 LUA_API int luaSL_pushquaternion(lua_State *L, double x, double y, double z, double s);
 LUA_API int luaSL_pushdetectedevent(lua_State *L, int index, bool valid, bool can_change_damage);
 // Pushes every constant from the loaded builtins.txt onto _G
 LUA_API void luaSL_set_constant_globals(lua_State *L);
+/// A `userthread` callback that hands the parent's thread data to a new thread
+LUA_API void luaSL_propagatethreaddata(lua_State *LP, lua_State *L);
 LUA_API int luaSL_createeventmanager(lua_State *L);
 LUA_API int luaSL_createtimermanager(lua_State *L);
 LUA_API const char *luaSL_checkuuid(lua_State *L, int num_arg, bool * compressed);
@@ -134,6 +130,7 @@ int lsl_list_to_string(lua_State *L, LuaTable *h, const char *sep, size_t sep_le
 void conj_quat(float *quat);
 void rot_vec(const float *vec, const float *rot, float *res);
 void copy_quat(float *dest, const float *src);
+void normalize_quaternion(const float* in, float* out);
 
 // Convert double to int32, returning INT32_MIN for NaN, Inf, or out-of-range values.
 // Matches Mono's unspecified overflow behavior.

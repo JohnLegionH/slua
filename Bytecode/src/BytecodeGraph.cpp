@@ -6,8 +6,9 @@
 #include "BytecodeGraphSerializer.h"
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAG(LuauCostModel)
 LUAU_FASTFLAGVARIABLE(LuauInlinerNamecallSelfFromMove)
+LUAU_FASTFLAGVARIABLE(LuauBytecodeLoadbSkip)
+LUAU_FASTFLAGVARIABLE(LuauBytecodeLongJumpParse)
 
 namespace Luau
 {
@@ -59,10 +60,8 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
     }
 
     int32_t codesize = readVarInt(data, offset);
-    // ServerLua: We need to copy this to a 4-byte aligned memory address to appease UBSan.
-    std::vector<Instruction> code(codesize);
-    memcpy(code.data(), data + offset, size_t(codesize) * sizeof(Instruction));
-
+    std::unique_ptr<Instruction[]> code = std::make_unique<Instruction[]>(codesize);
+    memcpy(code.get(), data + offset, codesize * sizeof(Instruction));
     offset += codesize * sizeof(Instruction);
 
     // read constants
@@ -291,15 +290,12 @@ std::optional<CompTimeBcFunction> fromFunctionBytecode(std::string bytecode, std
         }
     }
 
-    if (FFlag::LuauCostModel)
-    {
-        if ((fn.flags & LPF_INLINABLE) != 0)
-            readVarInt64(data, offset);
-    }
+    if ((fn.flags & LPF_INLINABLE) != 0)
+        readVarInt64(data, offset);
 
     std::vector<uint32_t> insnsPC;
     BytecodeGraphParser<BcVmConst> graphParser(fn);
-    if (!graphParser.rebuildGraph(code.data(), codesize, lines, insnsPC))
+    if (!graphParser.rebuildGraph(code.get(), codesize, lines, insnsPC))
         return {};
 
     for (BcFeedbackSlot& slot : fn.feedbackSlots)

@@ -14,33 +14,28 @@ using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(LuauSolverAgnosticStringification)
-LUAU_FASTFLAG(LuauCompoundAssignSeedsAstTypes)
+LUAU_FASTFLAG(LuauSimplifyDisjointReadProps)
 
 TEST_SUITE_BEGIN("TypeInferOperators");
 
 TEST_CASE_FIXTURE(Fixture, "or_joins_types")
 {
+    ScopedFastFlag _{FFlag::LuauSimplifyDisjointReadProps, true};
+
     CheckResult result = check(R"(
         local s = "a" or 10
         local x:string|number = s
     )");
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (!FFlag::DebugLuauForceOldSolver)
-    {
-        // FIXME: Regression
-        CHECK("(string & ~(false?)) | number" == toString(*requireType("s")));
-        CHECK("number | string" == toString(*requireType("x")));
-    }
-    else
-    {
-        CHECK_EQ(toString(*requireType("s")), "number | string");
-        CHECK_EQ(toString(*requireType("x")), "number | string");
-    }
+    CHECK_EQ(toString(*requireType("s")), "number | string");
+    CHECK_EQ(toString(*requireType("x")), "number | string");
 }
 
 TEST_CASE_FIXTURE(Fixture, "or_joins_types_with_no_extras")
 {
+    ScopedFastFlag _{FFlag::LuauSimplifyDisjointReadProps, true};
+
     CheckResult result = check(R"(
         local s = "a" or 10
         local x:number|string = s
@@ -48,21 +43,14 @@ TEST_CASE_FIXTURE(Fixture, "or_joins_types_with_no_extras")
     )");
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (!FFlag::DebugLuauForceOldSolver)
-    {
-        // FIXME: Regression.
-        CHECK("(string & ~(false?)) | number" == toString(*requireType("s")));
-        CHECK("number | string" == toString(*requireType("y")));
-    }
-    else
-    {
-        CHECK_EQ(toString(*requireType("s")), "number | string");
-        CHECK_EQ(toString(*requireType("y")), "number | string");
-    }
+    CHECK_EQ(toString(*requireType("s")), "number | string");
+    CHECK_EQ(toString(*requireType("y")), "number | string");
 }
 
 TEST_CASE_FIXTURE(Fixture, "or_joins_types_with_no_superfluous_union")
 {
+    ScopedFastFlag _{FFlag::LuauSimplifyDisjointReadProps, true};
+
     CheckResult result = check(R"(
         local s = "a" or "b"
         local x:string = s
@@ -72,7 +60,7 @@ TEST_CASE_FIXTURE(Fixture, "or_joins_types_with_no_superfluous_union")
     if (!FFlag::DebugLuauForceOldSolver)
     {
         // FIXME: Regression
-        CHECK("(string & ~(false?)) | string" == toString(requireType("s")));
+        CHECK("string | string" == toString(requireType("s")));
     }
     else
         CHECK("string" == toString(requireType("s")));
@@ -402,8 +390,6 @@ TEST_CASE_FIXTURE(Fixture, "compound_assign_basic")
 
 TEST_CASE_FIXTURE(Fixture, "compound_assign_mismatch_op")
 {
-    ScopedFastFlag sff{FFlag::LuauCompoundAssignSeedsAstTypes, true};
-
     CheckResult result = check(R"(
         local s = 10
         s += true
@@ -426,8 +412,6 @@ TEST_CASE_FIXTURE(Fixture, "compound_assign_mismatch_op")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "compound_assign_reports_invalid_vector_arithmetic")
 {
-    ScopedFastFlag sff{FFlag::LuauCompoundAssignSeedsAstTypes, true};
-
     CheckResult result = check(R"(
         local x = vector.zero
         x = x + 1
@@ -458,8 +442,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "compound_assign_reports_invalid_vector_arith
 
 TEST_CASE_FIXTURE(Fixture, "compound_assign_mismatch_result")
 {
-    ScopedFastFlag sff{FFlag::LuauCompoundAssignSeedsAstTypes, true};
-
     CheckResult result = check(R"(
         local s = 'hello'
         s += 10

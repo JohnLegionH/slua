@@ -26,9 +26,7 @@
 LUAU_FASTINT(LuauTypeInferIterationLimit)
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTFLAGVARIABLE(DebugLuauMagicVariableNames)
-LUAU_FASTFLAGVARIABLE(LuauAutocompleteDotMethodConversion)
 LUAU_FASTFLAG(LuauExportValueSyntax)
-LUAU_FASTFLAGVARIABLE(LuauUseExplicitTypeArgsInGenerics)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
@@ -134,32 +132,20 @@ static std::optional<TypeId> findExpectedTypeAt(const Module& module, AstNode* n
         {
             const FunctionType* ftv = nullptr;
 
-            if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-            {
-                TypeId funcType = nullptr;
+            TypeId funcType = nullptr;
 
-                if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
-                    funcType = *resolvedType;
+            if (const TypeId* resolvedType = module.astOverloadResolvedTypes.find(exprCall))
+                funcType = *resolvedType;
 
-                if (!funcType)
-                {
-                    auto it = module.astTypes.find(exprCall->func);
-                    if (!it)
-                        return std::nullopt;
-                    funcType = *it;
-                }
-
-                ftv = get<FunctionType>(follow(funcType));
-            }
-            else
+            if (!funcType)
             {
                 auto it = module.astTypes.find(exprCall->func);
-
                 if (!it)
                     return std::nullopt;
-
-                ftv = get<FunctionType>(follow(*it));
+                funcType = *it;
             }
+
+            ftv = get<FunctionType>(follow(funcType));
 
             if (!ftv)
                 return std::nullopt;
@@ -347,56 +333,8 @@ static void autocompleteProps(
         return;
     seen.insert(ty);
 
-    auto DEPRECATED_isWrongIndexer = [typeArena, builtinTypes, &module, rootTy, indexType](Luau::TypeId type)
-    {
-        if (indexType == PropIndexType::Key)
-            return false;
-
-        bool calledWithSelf = indexType == PropIndexType::Colon;
-
-        auto isCompatibleCall = [typeArena, builtinTypes, &module, rootTy, calledWithSelf](const FunctionType* ftv)
-        {
-            // Strong match with definition is a success
-            if (calledWithSelf == ftv->hasSelf)
-                return true;
-
-            // Calls on extern types require strict match between how function is declared and how it's called
-            if (get<ExternType>(rootTy))
-                return false;
-
-            // When called with ':', but declared without 'self', it is invalid if a function has incompatible first argument or no arguments at all
-            // When called with '.', but declared with 'self', it is considered invalid if first argument is compatible
-            if (std::optional<TypeId> firstArgTy = first(ftv->argTypes))
-            {
-                if (checkTypeMatch(module, rootTy, *firstArgTy, NotNull{module.getModuleScope().get()}, typeArena, builtinTypes))
-                    return calledWithSelf;
-            }
-
-            return !calledWithSelf;
-        };
-
-        if (const FunctionType* ftv = get<FunctionType>(type))
-            return !isCompatibleCall(ftv);
-
-        // For intersections, any part that is successful makes the whole call successful
-        if (const IntersectionType* itv = get<IntersectionType>(type))
-        {
-            for (auto subType : itv->parts)
-            {
-                if (const FunctionType* ftv = get<FunctionType>(Luau::follow(subType)))
-                {
-                    if (isCompatibleCall(ftv))
-                        return false;
-                }
-            }
-        }
-
-        return calledWithSelf;
-    };
-
-    // Classification used only when FFlag::LuauAutocompleteDotMethodConversion is enabled. Splits
-    // the wrong-indexer case into "wrong, but auto-fixable by rewriting '.' to ':'" vs. "wrong for
-    // some other reason", and otherwise mirrors isWrongIndexer.
+    // Splits the wrong-indexer case into "wrong, but auto-fixable by rewriting '.' to ':'" vs.
+    // "wrong for some other reason".
     enum class IndexerStatus
     {
         Ok,
@@ -490,19 +428,10 @@ static void autocompleteProps(
                 ParenthesesRecommendation parens =
                     indexType == PropIndexType::Key ? ParenthesesRecommendation::None : getParenRecommendation(ty, nodes, typeCorrect);
 
-                bool replaceDot = false;
-                bool wrong = false;
-                if (FFlag::LuauAutocompleteDotMethodConversion)
-                {
-                    IndexerStatus s = classifyIndexer(type);
-                    replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
-                    wrong = (s == IndexerStatus::WrongOther);
-                }
-                else
-                {
-                    wrong = DEPRECATED_isWrongIndexer(type);
-                }
-                bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
+                IndexerStatus s = classifyIndexer(type);
+                const bool replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+                const bool wrong = (s == IndexerStatus::WrongOther);
+                const bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
 
                 result[stringSingleton->value] = AutocompleteEntry{
                     AutocompleteEntryKind::String,
@@ -546,16 +475,9 @@ static void autocompleteProps(
 
                 bool replaceDot = false;
                 bool wrong = false;
-                if (FFlag::LuauAutocompleteDotMethodConversion)
-                {
-                    IndexerStatus s = classifyIndexer(type);
-                    replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
-                    wrong = (s == IndexerStatus::WrongOther);
-                }
-                else
-                {
-                    wrong = DEPRECATED_isWrongIndexer(type);
-                }
+                IndexerStatus s = classifyIndexer(type);
+                replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+                wrong = (s == IndexerStatus::WrongOther);
                 bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
 
                 result[name] = AutocompleteEntry{
@@ -601,12 +523,95 @@ static void autocompleteProps(
         }
     };
 
+    auto fillPrivateProps = [&](const DenseHashMap<std::string, TypeId>& props)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+        for (const auto& [propName, propTy] : props)
+        {
+            if (propName == kParseNameError)
+                continue;
+
+            TypeId followedPropTy = follow(propTy);
+
+            TypeCorrectKind typeCorrect = indexType == PropIndexType::Key
+                                              ? TypeCorrectKind::Correct
+                                              : checkTypeCorrectKind(module, typeArena, builtinTypes, nodes.back(), {{}, {}}, propTy);
+
+            ParenthesesRecommendation parens =
+                indexType == PropIndexType::Key ? ParenthesesRecommendation::None : getParenRecommendation(propTy, nodes, typeCorrect);
+
+            IndexerStatus s = classifyIndexer(followedPropTy);
+            bool replaceDot = (s == IndexerStatus::WrongConvertibleToColon);
+            bool wrong = (s == IndexerStatus::WrongOther);
+            bool withSelf = replaceDot ? true : (indexType == PropIndexType::Colon);
+
+            result[propName] = AutocompleteEntry{
+                AutocompleteEntryKind::Property,
+                followedPropTy,
+                false, // TODO CLI-200853: we will allow attributes on methods in the future
+                wrong,
+                typeCorrect,
+                containingExternType,
+                std::nullopt,
+                std::nullopt,
+                {},
+                parens,
+                {},
+                withSelf,
+                replaceDot
+            };
+        }
+    };
+
     if (auto cls = get<ExternType>(ty))
     {
         containingExternType = containingExternType.value_or(cls);
         fillProps(cls->props);
-        if (cls->parent)
-            autocompleteProps(module, typeArena, builtinTypes, rootTy, *cls->parent, indexType, nodes, result, seen, containingExternType);
+        if (std::optional<TypeId> parent = FFlag::DebugLuauUserDefinedClasses ? getClassParent(cls) : cls->parent)
+            autocompleteProps(module, typeArena, builtinTypes, rootTy, *parent, indexType, nodes, result, seen, containingExternType);
+
+        if (FFlag::DebugLuauUserDefinedClasses && cls->relation)
+        {
+            TypeId instanceTy = ty, classTy = ty;
+            if (const Obj* obj = cls->relation->get_if<Obj>())
+                instanceTy = follow(obj->ty);
+            else if (const Klass* klass = cls->relation->get_if<Klass>())
+                classTy = follow(klass->ty);
+            else
+                LUAU_UNREACHABLE();
+
+            bool inClassBody = false;
+            for (AstNode* node : nodes)
+            {
+                if (!node->is<AstStatClass>())
+                    continue;
+
+                const AstStatClass* classNode = node->as<AstStatClass>();
+
+                // We use the start of the nodes because edits under fragment AC could move the ends
+                if (classNode->location.begin == cls->definitionLocation->begin && cls->definitionModuleName == module.name)
+                {
+                    inClassBody = true;
+                    break;
+                }
+            }
+
+            if (inClassBody)
+            {
+                // Add private static props
+                LUAU_ASSERT(is<ExternType>(classTy));
+                if (const ExternType* classExtern = get<ExternType>(classTy))
+                    fillPrivateProps(classExtern->privateProps);
+
+                // Add private instance props if needed
+                if (cls->relation->get_if<Klass>())
+                {
+                    LUAU_ASSERT(is<ExternType>(instanceTy));
+                    if (const ExternType* instanceExtern = get<ExternType>(instanceTy))
+                        fillPrivateProps(instanceExtern->privateProps);
+                }
+            }
+        }
     }
     else if (auto tbl = get<TableType>(ty))
     {
@@ -2101,31 +2106,20 @@ static std::optional<AutocompleteEntry> makeAnonymousAutofilled(
 
     const FunctionType* outerFunction = nullptr;
 
-    if (FFlag::LuauUseExplicitTypeArgsInGenerics)
-    {
-        TypeId funcType = nullptr;
+    TypeId funcType = nullptr;
 
-        if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
-            funcType = *resolvedType;
+    if (const TypeId* resolvedType = module->astOverloadResolvedTypes.find(call))
+        funcType = *resolvedType;
 
-        if (!funcType)
-        {
-            TypeId* typeIter = module->astTypes.find(call->func);
-            if (!typeIter)
-                return std::nullopt;
-            funcType = *typeIter;
-        }
-
-        outerFunction = get<FunctionType>(follow(funcType));
-    }
-    else
+    if (!funcType)
     {
         TypeId* typeIter = module->astTypes.find(call->func);
         if (!typeIter)
             return std::nullopt;
-
-        outerFunction = get<FunctionType>(follow(*typeIter));
+        funcType = *typeIter;
     }
+
+    outerFunction = get<FunctionType>(follow(funcType));
 
     if (!outerFunction)
         return std::nullopt;

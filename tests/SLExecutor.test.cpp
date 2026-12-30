@@ -5,6 +5,7 @@
 #include "lua.h"
 #include "lualib.h"
 #include "Luau/Executor.h"
+#include "Luau/Harness.h"
 #include "Luau/Script.h"
 #include "llsl.h"
 
@@ -33,7 +34,6 @@ using namespace Luau;
 using namespace Luau::Executor;
 
 LUAU_FASTFLAG(SLuaEagerWeakClear)
-LUAU_FASTFLAG(LuauCoroutineFinally)
 
 // Wraps bytes the caller supplies, which no compiler need have produced, and
 // can declare a charged size the payload doesn't match. Tests that just want a
@@ -578,6 +578,80 @@ TEST_CASE("LSLEvents registry")
     CHECK(std::string(lslEventName((int)extended.size())) == "brand_new");
     luauSL_init_global_builtins(nullptr);
     CHECK(lslEventIndex("brand_new") == 0);
+}
+
+TEST_CASE("LSLBuiltins signatures")
+{
+    luauSL_init_global_builtins(nullptr);
+
+    const std::vector<Luau::SLParam>* timer = Luau::lslEventParams(LSLEvent::Timer);
+    REQUIRE(timer != nullptr);
+    CHECK(timer->empty());
+
+    const std::vector<Luau::SLParam>* touch_start = Luau::lslEventParams(LSLEvent::TouchStart);
+    REQUIRE(touch_start != nullptr);
+    REQUIRE(touch_start->size() == 1);
+    CHECK((*touch_start)[0].type == Luau::LST_INTEGER);
+    CHECK((*touch_start)[0].name == "num_detected");
+
+    const std::vector<Luau::SLParam>* link_message = Luau::lslEventParams(LSLEvent::LinkMessage);
+    REQUIRE(link_message != nullptr);
+    REQUIRE(link_message->size() == 4);
+    CHECK((*link_message)[0].type == Luau::LST_INTEGER);
+    CHECK((*link_message)[2].type == Luau::LST_STRING);
+    CHECK((*link_message)[3].type == Luau::LST_KEY);
+    CHECK((*link_message)[3].name == "id");
+
+    CHECK(Luau::lslEventParams(0) == nullptr);
+    CHECK(Luau::lslEventParams((int)getLSLEventNames().size() + 1) == nullptr);
+
+    // An event that didn't come from a builtins.txt has no parameters to give
+    std::vector<std::string> extended = getLSLEventNames();
+    extended.push_back("brand_new");
+    REQUIRE(setLSLEventNames(extended));
+    CHECK(Luau::lslEventParams((int)extended.size()) == nullptr);
+    CHECK(Luau::lslEventParams(LSLEvent::LinkMessage) != nullptr);
+    luauSL_init_global_builtins(nullptr);
+
+    const Luau::SLFunctionSignature* message_linked = Luau::luauSL_find_function("llMessageLinked");
+    REQUIRE(message_linked != nullptr);
+    CHECK(message_linked->name == "llMessageLinked");
+    CHECK(message_linked->returnType == Luau::LST_NULL);
+    REQUIRE(message_linked->params.size() == 4);
+    CHECK(message_linked->params[0].type == Luau::LST_INTEGER);
+    CHECK(message_linked->params[0].name == "link");
+    CHECK(message_linked->params[3].type == Luau::LST_KEY);
+
+    const Luau::SLFunctionSignature* get_owner = Luau::luauSL_find_function("llGetOwner");
+    REQUIRE(get_owner != nullptr);
+    CHECK(get_owner->returnType == Luau::LST_KEY);
+    CHECK(get_owner->params.empty());
+
+    CHECK(Luau::luauSL_find_function("llNotAFunction") == nullptr);
+    CHECK(Luau::luauSL_find_function(nullptr) == nullptr);
+    // Constants and events are not functions
+    CHECK(Luau::luauSL_find_function("ZERO_VECTOR") == nullptr);
+    CHECK(Luau::luauSL_find_function("timer") == nullptr);
+
+    CHECK(Luau::lslEventIsMulti(LSLEvent::TouchStart));
+    CHECK(Luau::lslEventIsMulti(LSLEvent::OnDamage));
+    CHECK(!Luau::lslEventIsMulti(LSLEvent::Timer));
+    CHECK(!Luau::lslEventIsMulti(LSLEvent::LinkMessage));
+    CHECK(!Luau::lslEventIsMulti(0));
+
+    const Luau::SLFunctionSignature* detected_st = Luau::luauSL_find_function("llDetectedTouchST");
+    REQUIRE(detected_st != nullptr);
+    CHECK(std::string(Luau::luauSL_detected_field(*detected_st)) == "TouchST");
+    CHECK(Luau::luauSL_detected_field(*get_owner) == nullptr);
+    CHECK(Luau::luauSL_detected_field(*message_linked) == nullptr);
+
+    CHECK(std::string(Luau::lslTypeName(Luau::LST_NULL)) == "void");
+    CHECK(std::string(Luau::lslTypeName(Luau::LST_QUATERNION)) == "rotation");
+    CHECK(Luau::lslTypeName(Luau::LST_ERROR) == nullptr);
+    CHECK(Luau::lslTypeFromName("rotation") == Luau::LST_QUATERNION);
+    CHECK(Luau::lslTypeFromName("void") == Luau::LST_NULL);
+    CHECK(Luau::lslTypeFromName("quaternion") == Luau::LST_ERROR);
+    CHECK(Luau::lslTypeFromName(nullptr) == Luau::LST_ERROR);
 }
 
 TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor handler registers")
@@ -1431,145 +1505,6 @@ TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor run window catch-up collects the wind
     CHECK(lua_gc(instance, LUA_GCCOUNT, 0) < peak_kb);
 }
 
-// Real quanta clock, handler put in at the deadline by a watchdog thread or a
-// timer signal. The policies below all get the same tests.
-static HostCallbacks deadlineCallbacks(InterruptInstallPolicy policy)
-{
-    HostCallbacks callbacks;
-    callbacks.interruptInstallPolicy = policy;
-    return callbacks;
-}
-
-static const std::vector<InterruptInstallPolicy> kDeadlinePolicies = {
-    InterruptInstallPolicy::Threaded,
-#if defined(__linux__)
-    InterruptInstallPolicy::Signal,
-#endif
-};
-
-static const char* kBusyLoop = R"(
-    local total = 0
-    for i = 1, 1000000000 do
-        total += i
-    end
-)";
-
-TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor watchdog preempts a busy script")
-{
-    for (InterruptInstallPolicy policy : kDeadlinePolicies)
-    {
-        INFO("policy ", (int)policy);
-        TestProvisioner host{deadlineCallbacks(policy)};
-        std::shared_ptr<Script> script = host.provisionScript(compileTestAsset(kBusyLoop), makeScriptConfig());
-        REQUIRE(script != nullptr);
-        REQUIRE(script->loadDefaultState());
-
-        // 1e9 iterations can't finish inside 2ms, so preemption is the only way out
-        RunResult result = resumeRaw(*script, 0.002);
-        REQUIRE(result.status == HandlerRunStatus::Preempted);
-        CHECK(script->isYieldDue());
-        CHECK(script->getInstanceState()->global->GCthreshold < SIZE_MAX);
-        // The fired handler doesn't outlive the window
-        CHECK((lua_callbacks(script->getInstanceState())->interrupt == nullptr));
-        CHECK(host.getWatchdogStats().fires == 1);
-    }
-}
-
-TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor watchdog honors a mid-window sleep")
-{
-    for (InterruptInstallPolicy policy : kDeadlinePolicies)
-    {
-        INFO("policy ", (int)policy);
-        TestProvisioner host{deadlineCallbacks(policy)};
-        std::shared_ptr<Script> script = host.provisionScript(compileTestAsset(kBusyLoop), makeScriptConfig());
-        REQUIRE(script != nullptr);
-        REQUIRE(script->loadDefaultState());
-
-        // Quanta generous enough that only the sleep can preempt us
-        RunResult result;
-        {
-            RunWindow window(*script, 10.0);
-            script->setSleep(0.5f);
-            result = script->resumeEventHandler();
-        }
-        REQUIRE(result.status == HandlerRunStatus::Preempted);
-        CHECK(script->isYieldDue());
-    }
-}
-
-TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor watchdog uninstalls a withdrawn force-yield")
-{
-    for (InterruptInstallPolicy policy : kDeadlinePolicies)
-    {
-        INFO("policy ", (int)policy);
-        TestProvisioner host{deadlineCallbacks(policy)};
-        std::shared_ptr<Script> script = host.provisionScript(compileTestAsset(R"(
-            local total = 0
-            for i = 1, 1000 do
-                total += i
-            end
-        )"), makeScriptConfig());
-        REQUIRE(script != nullptr);
-        REQUIRE(script->loadDefaultState());
-
-        // The set installs the handler. The first safepoint finds nothing to do
-        // and the deadline far away, so it uninstalls itself.
-        RunResult result;
-        {
-            RunWindow window(*script, 10.0);
-            script->setForceYield(true);
-            script->setForceYield(false);
-            result = script->resumeEventHandler();
-        }
-        REQUIRE(result.status == HandlerRunStatus::Ok);
-        CHECK(!script->isYieldDue());
-        CHECK((lua_callbacks(script->getInstanceState())->interrupt == nullptr));
-    }
-}
-
-TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor deadline installers honor the host fire lead")
-{
-    for (InterruptInstallPolicy policy : kDeadlinePolicies)
-    {
-        INFO("policy ", (int)policy);
-        HostCallbacks callbacks = deadlineCallbacks(policy);
-        // A lead longer than the window means the deadline is already inside
-        // it when the window opens, so the handler goes in up front and the
-        // first safepoint yields.
-        callbacks.interruptFireLead = 1.0;
-        TestProvisioner host{callbacks};
-        std::shared_ptr<Script> script = host.provisionScript(compileTestAsset(kBusyLoop), makeScriptConfig());
-        REQUIRE(script != nullptr);
-        REQUIRE(script->loadDefaultState());
-
-        RunResult result = resumeRaw(*script, 0.002);
-        REQUIRE(result.status == HandlerRunStatus::Preempted);
-        CHECK(script->isYieldDue());
-        WatchdogStats stats = host.getWatchdogStats();
-        CHECK(stats.fires == 1);
-        CHECK(stats.fireLead == 1.0);
-    }
-}
-
-#if defined(__linux__)
-TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor signal installer handles a deadline that is already due")
-{
-    TestProvisioner host{deadlineCallbacks(InterruptInstallPolicy::Signal)};
-    std::shared_ptr<Script> script = host.provisionScript(compileTestAsset(kBusyLoop), makeScriptConfig());
-    REQUIRE(script != nullptr);
-    REQUIRE(script->loadDefaultState());
-
-    // A zero quanta puts the deadline inside the fire lead before the timer
-    // could be asked for anything, so the install has to happen inline and
-    // the first safepoint yields.
-    RunResult result = resumeRaw(*script, 0.0);
-    REQUIRE(result.status == HandlerRunStatus::Preempted);
-    CHECK(script->isYieldDue());
-    CHECK(host.getWatchdogStats().fires == 1);
-    CHECK((lua_callbacks(script->getInstanceState())->interrupt == nullptr));
-}
-#endif
-
 TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor memory limit")
 {
     TestAsset asset = compileTestAsset(R"(
@@ -2404,7 +2339,6 @@ struct StatefulProvisionerT : Provisioner<S>, FakeQuantaClock
     {
         HostCallbacks callbacks;
         callbacks.quantaClockProvider = FakeQuantaClock::read;
-        callbacks.interruptInstallPolicy = InterruptInstallPolicy::Resident;
         return callbacks;
     }
 
@@ -3150,13 +3084,154 @@ TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor guards engine threads from coroutine 
     }
     SUBCASE("finally")
     {
-        ScopedFastFlag coroutine_finally{FFlag::LuauCoroutineFinally, true};
         TestScript ts(R"(
             local ok, err = pcall(coroutine.finally, coroutine.running(), function() end)
             print(`{ok}:{string.match(err, "coroutine is not accessible")}`)
         )");
         ts.start();
         checkCapture(ts.host.printed, {"false:coroutine is not accessible"});
+    }
+}
+
+// A finalizer runs on whichever thread resumed or closed its coroutine, so the
+// quantum can run out inside one
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor finalizers survive preemption")
+{
+    TestAsset asset = compileTestAsset(R"(
+        local function spin(n)
+            local total = 0
+            for i = 1, n do
+                total += i
+            end
+            return total
+        end
+
+        local function watch(co, name)
+            coroutine.finally(co, function(status, value)
+                print(`{name} second:{status}:{value}:{spin(200)}`)
+            end)
+            coroutine.finally(co, function(status, value)
+                print(`{name} entered`)
+                print(`{name} first:{status}:{value}:{spin(200)}`)
+            end)
+        end
+
+        local finished = coroutine.create(function()
+            coroutine.yield()
+            return "ret"
+        end)
+        watch(finished, "resume")
+        coroutine.resume(finished)
+        local ok, value = coroutine.resume(finished)
+        print(`resume:{ok}:{value}`)
+
+        local closed = coroutine.create(function()
+            coroutine.yield()
+        end)
+        watch(closed, "close")
+        coroutine.resume(closed)
+        print(`close:{coroutine.close(closed)}`)
+    )");
+
+    TestScript first(asset);
+    first.loadDefaultState();
+    first.host.clock_step = 0.001;
+
+    SUBCASE("in place")
+    {
+        int preemptions = 0;
+        resumeToCompletion(first.exec, 0.003, HandlerRunStatus::Ok, &preemptions);
+        CHECK(preemptions >= 1);
+        checkCapture(first.host.printed, {
+            "resume entered",
+            "resume first:finished:ret:20100",
+            "resume second:finished:ret:20100",
+            "resume:true:ret",
+            "close entered",
+            "close first:cancelled:nil:20100",
+            "close second:cancelled:nil:20100",
+            "close:true",
+        });
+    }
+    SUBCASE("across a round trip")
+    {
+        // Stop at the first preemption after a finalizer has started
+        while (first.host.printed.empty())
+        {
+            first.exec.setSleep(0.0f);
+            resume(first.exec, 0.003, HandlerRunStatus::Preempted);
+        }
+        checkCapture(first.host.printed, {"resume entered"});
+
+        std::string payload = serialize(first.exec);
+
+        TestScript second(asset);
+        restore(second.exec, payload);
+        resumeToCompletion(second.exec, 1.0);
+        checkCapture(second.host.printed, {
+            "resume first:finished:ret:20100",
+            "resume second:finished:ret:20100",
+            "resume:true:ret",
+            "close entered",
+            "close first:cancelled:nil:20100",
+            "close second:cancelled:nil:20100",
+            "close:true",
+        });
+    }
+}
+
+// Finalizers that return without yielding are chained on the C stack, outside
+// the VM's C call accounting. The memory limit is what bounds the chain.
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor finalizer chain depth")
+{
+    TestScript ts(R"(
+        local co = coroutine.create(function() end)
+        for i = 1, 4000 do
+            coroutine.finally(co, type)
+        end
+        print(`{coroutine.resume(co)}`)
+    )");
+    ts.loadDefaultState();
+    resumeToCompletion(ts.exec, 1.0);
+    checkCapture(ts.host.printed, {"true"});
+}
+
+// A wrapped coroutine can't run its finalizers, and they must not run later
+// from coroutine.close() either
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor wrapped coroutine drops its finalizers")
+{
+    const char* prelude = R"(
+        local function attempt(body)
+            local co
+            local wrapped = coroutine.wrap(function()
+                co = coroutine.running()
+                coroutine.yield()
+                return body()
+            end)
+            wrapped()
+
+            local ran = false
+            coroutine.finally(co, function()
+                ran = true
+            end)
+
+            local ok, err = pcall(wrapped)
+            print(`{ok}:{string.match(err, "cannot run finalizers from a wrapped coroutine")}`)
+            print(`{(coroutine.close(co))}:{ran}`)
+        end
+    )";
+
+    SUBCASE("finished body")
+    {
+        TestScript ts((std::string(prelude) + "attempt(function() return 1 end)").c_str());
+        ts.start();
+        checkCapture(ts.host.printed, {"false:cannot run finalizers from a wrapped coroutine", "true:false"});
+    }
+    SUBCASE("errored body")
+    {
+        TestScript ts((std::string(prelude) + "attempt(function() error('wrap error') end)").c_str());
+        ts.start();
+        checkCapture(ts.host.printed, {"false:cannot run finalizers from a wrapped coroutine", "false:false"});
     }
 }
 
@@ -3542,6 +3617,156 @@ TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor state change survives serialization")
     }
 }
 
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor LSL state change in a function defers to handler end")
+{
+    TestScript ts(R"(
+        integer change() {
+            if (TRUE) state other;
+            return 13;
+        }
+        default {
+            state_entry() {
+                integer r = change();
+                print("after r=" + (string)r);
+            }
+        }
+        state other {
+            state_entry() {
+                print("in_other");
+            }
+        }
+    )", true);
+    ts.start();
+    Script& exec = ts.exec;
+
+    // `state` only returns from the function, the handler runs on to its end
+    RunResult result = dispatch(exec, LSLEvent::StateEntry, HandlerRunStatus::StateChange);
+    CHECK(result.newState == 1);
+    checkCapture(ts.host.printed, {"after r=0"});
+    CHECK(exec.isStateChangePending());
+
+    exec.nextState();
+    dispatch(exec, LSLEvent::StateEntry);
+    checkCapture(ts.host.printed, {"after r=0", "in_other"});
+}
+
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor LSL state change to the current state is ignored")
+{
+    SUBCASE("it doesn't displace an earlier target")
+    {
+        TestScript ts(R"(
+            to_other() {
+                if (TRUE) state other;
+            }
+            to_default() {
+                if (TRUE) state default;
+            }
+            default {
+                state_entry() {
+                    to_other();
+                    to_default();
+                    print("finished");
+                }
+            }
+            state other {
+                state_entry() {}
+            }
+        )", true);
+        ts.start();
+
+        RunResult result = dispatch(ts.exec, LSLEvent::StateEntry, HandlerRunStatus::StateChange);
+        CHECK(result.newState == 1);
+        checkCapture(ts.host.printed, {"finished"});
+    }
+
+    SUBCASE("on its own it just ends the handler")
+    {
+        TestScript ts(R"(
+            default {
+                state_entry() {
+                    state default;
+                    print("unreachable");
+                }
+                state_exit() {
+                    print("leaving");
+                }
+            }
+        )", true);
+        ts.start();
+        Script& exec = ts.exec;
+
+        dispatch(exec, LSLEvent::StateEntry);
+        CHECK_FALSE(exec.isStateChangePending());
+        CHECK(exec.getCurrentEvents() == 0);
+        CHECK(ts.host.printed.empty());
+    }
+}
+
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor LSL later state change wins")
+{
+    TestScript ts(R"(
+        to_other() {
+            if (TRUE) state other;
+        }
+        default {
+            state_entry() {
+                to_other();
+                state third;
+            }
+        }
+        state other {
+            state_entry() {}
+        }
+        state third {
+            state_entry() {}
+        }
+    )", true);
+    ts.start();
+
+    RunResult result = dispatch(ts.exec, LSLEvent::StateEntry, HandlerRunStatus::StateChange);
+    CHECK(result.newState == 2);
+}
+
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor LSL deferred state change survives preemption")
+{
+    TestScript ts(R"(
+        to_other() {
+            if (TRUE) state other;
+        }
+        default {
+            state_entry() {
+                to_other();
+                integer i = 0;
+                while (i < 100000) {
+                    i = i + 1;
+                }
+                print("done");
+            }
+            state_exit() {
+                print("leaving");
+            }
+        }
+        state other {
+            state_entry() {}
+        }
+    )", true);
+    ts.start();
+    Script& exec = ts.exec;
+
+    ts.host.clock_step = 0.001;
+    dispatch(exec, LSLEvent::StateEntry, HandlerRunStatus::Preempted, nullptr, nullptr, 0.005);
+    REQUIRE(exec.isHandlerActive());
+    // state_exit waits for the handler that asked for the change
+    CHECK(exec.getNextState() == 1);
+    CHECK((exec.getCurrentEvents() & LSLEventBit::StateExit) == 0);
+
+    ts.host.clock_step = 0.0;
+    RunResult result = resume(exec, 1.0, HandlerRunStatus::StateChange);
+    CHECK(result.newState == 1);
+    CHECK(exec.getCurrentEvents() == LSLEventBit::StateExit);
+    checkCapture(ts.host.printed, {"done"});
+}
+
 TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor serialize mid-handler roundtrip")
 {
     TestAsset asset = compileTestAsset(R"(
@@ -3579,6 +3804,119 @@ TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor serialize mid-handler roundtrip")
     checkCapture(second.host.printed, {"done"});
     // The original instance never reached the print
     CHECK(first.host.printed.empty());
+}
+
+// A VM of the host's own making, with the SL runtime state the
+// harness asks for and the harness under a global of the host's choosing
+struct HarnessManagerVM
+{
+    lua_SLRuntimeState runtime;
+    lua_State* L = luaL_newstate();
+    std::unique_ptr<Harness> harness;
+
+    explicit HarnessManagerVM(const HarnessOptions& options)
+    {
+        luaL_openlibs(L);
+        runtime.slIdentifier = LUA_SL_IDENTIFIER;
+        lua_setthreaddata(L, &runtime);
+        lua_callbacks(L)->userthread = luaSL_propagatethreaddata;
+        luaopen_sl(L, true);
+
+        harness = std::make_unique<Harness>(L, options);
+        harness->push(L);
+        lua_setglobal(L, "host");
+    }
+
+    ~HarnessManagerVM()
+    {
+        // The harness has to go while the VM is still there to let go of
+        harness.reset();
+        lua_close(L);
+    }
+
+    // Runs manager code and returns the string it returned
+    std::string run(const std::string& source)
+    {
+        std::string bytecode = Luau::compile(source);
+        REQUIRE(luau_load(L, "=manager", bytecode.data(), bytecode.size(), 0) == 0);
+        int status = lua_pcall(L, 0, 1, 0);
+        const char* text = lua_tostring(L, -1);
+        std::string result = text ? text : "";
+        lua_pop(L, 1);
+        REQUIRE_MESSAGE(status == LUA_OK, result);
+        return result;
+    }
+};
+
+// `ctx` is a map of asset name to SLua source
+static bool harnessTestAssets(void* ctx, const char* name, std::string& asset, std::string& error)
+{
+    const auto& sources = *static_cast<const std::map<std::string, std::string>*>(ctx);
+    auto found = sources.find(name);
+    if (found == sources.end())
+    {
+        error = std::string("no asset named ") + name;
+        return false;
+    }
+    asset = compileTestAsset(found->second.c_str()).bytes;
+    return true;
+}
+
+TEST_CASE_FIXTURE(SLuaFixture, "SLExecutor harness runs in a host's own VM")
+{
+    std::map<std::string, std::string> sources = {
+        {"echo", R"(
+            LLEvents:on("link_message", function(sender, num, str, id)
+                print(`heard:{num}:{str}`)
+            end)
+        )"},
+    };
+
+    HarnessOptions options;
+    options.callbacks.clockProvider = [](lua_State*) {
+        return lua_clock();
+    };
+    options.quanta = 0.001;
+    options.assetProvider = harnessTestAssets;
+    options.assetContext = &sources;
+
+    auto manager = [](int num) {
+        return R"(
+            local script = host:spawn("echo")
+            assert(host:run_until_idle(5))
+            assert(script:post("link_message", 0, )" +
+               std::to_string(num) + R"(, "hi", ""))
+            local idle, events = host:run_until_idle(5)
+            assert(idle)
+            local texts = {}
+            for _, event in events do
+                if event.type == "output" then
+                    table.insert(texts, event.text)
+                end
+            end
+            return table.concat(texts, "|")
+        )";
+    };
+
+    // Two at once, sharing nothing
+    HarnessManagerVM first(options);
+    HarnessManagerVM second(options);
+    CHECK(first.run(manager(1)) == "heard:1:hi");
+    CHECK(second.run(manager(2)) == "heard:2:hi");
+    first.harness->addLog(LogLevel::Info, "test", "for the first only");
+    CHECK(second.harness->takeLogEntries().empty());
+    CHECK(first.harness->takeLogEntries().size() == 1);
+
+    // A name the provider doesn't know is the manager's error to catch
+    CHECK(first.run(R"(return tostring(pcall(host.spawn, host, "missing")))") == "false");
+
+    // Destroying a harness leaves what its VM still holds of it dead, not dangling
+    first.run(R"(kept = host:spawn("echo") return "")");
+    first.harness.reset();
+    CHECK(first.run(R"(return tostring(pcall(host.time, host)))") == "false");
+    CHECK(first.run(R"(return kept.status)") == "dead");
+    CHECK(first.run(R"(return kept.name)") == "echo");
+    CHECK(first.run(R"(return tostring(pcall(kept.stats, kept)))") == "false");
 }
 
 TEST_SUITE_END();

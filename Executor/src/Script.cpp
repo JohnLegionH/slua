@@ -131,11 +131,8 @@ Script::Script(const std::shared_ptr<IImage>& image, const ScriptConfig& config)
     randomProvider = callbacks.randomProvider;
     setTimerEventCb = callbacks.setTimerEventCb;
     eventHandlerRegistrationCb = callbacks.eventHandlerRegistrationCb;
+    changeStateCb = Script::changeStateCallback;
     mQuantaClockProvider = callbacks.quantaClockProvider;
-
-    mInterruptInstaller = image->getProvisioner().getInterruptInstaller();
-    LUAU_ASSERT(mInterruptInstaller != nullptr);
-    mCallbacks = lua_callbacks(image->getEnvironment().getBaseState());
 }
 
 Script::~Script()
@@ -293,8 +290,6 @@ void Script::beginRunWindow(double quanta)
     global_State* global = mImage->getEnvironment().getBaseState()->global;
     mSavedGCThreshold = global->GCthreshold;
     global->GCthreshold = SIZE_MAX;
-
-    mInterruptInstaller->installWithin(mCallbacks, quanta);
 }
 
 void Script::endRunWindow()
@@ -303,10 +298,8 @@ void Script::endRunWindow()
     mRunWindowOpen = false;
     mForceYield = false;
 
-    mInterruptInstaller->cancel();
-    // A fired handler would otherwise linger through the catch-up below
-    mCallbacks->interrupt = nullptr;
-
+    // The interrupt handler sees the catch-up below too, and ignores it:
+    // nothing is in execution, and the base state is no script's.
     lua_State* base = mImage->getEnvironment().getBaseState();
     global_State* global = base->global;
     LUAU_ASSERT(global->GCthreshold == SIZE_MAX);
@@ -319,15 +312,11 @@ void Script::endRunWindow()
 void Script::setSleep(float sleep)
 {
     mSleep = sleep;
-    if (sleep > 0.0f && mRunWindowOpen)
-        mInterruptInstaller->installNow();
 }
 
 void Script::setForceYield(bool force)
 {
     mForceYield = force;
-    if (force && mRunWindowOpen)
-        mInterruptInstaller->installNow();
 }
 
 RunResult Script::callEventHandler(int event_index, PushArgsFn pushArgs, void* push_args_ctx)
@@ -545,7 +534,17 @@ RunResult Script::handleEventHandlerStatus(int status)
         // it exactly once.
         bool first_completion = !mMainFunctionComplete;
         mMainFunctionComplete = true;
+        // state_exit is already part of a change, it can only retarget it
+        bool state_changed = mIsLSL && isStateChangePending() && mCurrentHandler != LSLEventBit::StateExit;
         destroyHandlerThread();
+        if (state_changed)
+        {
+            // The departing state's state_exit runs first, if it has one.
+            // The host commits the change with nextState() after that.
+            if (mEventHandlers & LSLEventBit::StateExit)
+                mCurrentEvents |= LSLEventBit::StateExit;
+            return {HandlerRunStatus::StateChange, mNextState, first_completion};
+        }
         return {HandlerRunStatus::Ok, 0, first_completion};
     }
     case LUA_YIELD:
@@ -554,28 +553,8 @@ RunResult Script::handleEventHandlerStatus(int status)
             destroyHandlerThread();
             return {HandlerRunStatus::Fault, 0};
         }
-        // Preemption goes through lua_break, so a yield is either LSL's state
-        // change or the script's own coroutine.yield on the handler thread
-        if (mIsLSL && lua_gettop(mHandlerState) == 1)
-        {
-            // Just yielded a new state number, mark this handler finished.
-            // The host commits the change with nextState() once any
-            // state_exit has run.
-            int isnum = 0;
-            int new_state = (int)lua_tounsignedx(mHandlerState, 1, &isnum);
-            if (!isnum || new_state < 0 || (size_t)new_state >= mImage->getStateHandlerMasks().size())
-            {
-                setFault(FaultKind::Runtime, "invalid state change");
-                destroyHandlerThread();
-                return {HandlerRunStatus::Fault, 0};
-            }
-            destroyHandlerThread();
-            // The departing state's state_exit runs first, if it has one
-            mNextState = new_state;
-            if (mEventHandlers & LSLEventBit::StateExit)
-                mCurrentEvents |= LSLEventBit::StateExit;
-            return {HandlerRunStatus::StateChange, new_state};
-        }
+        // Preemption goes through lua_break, so a yield is the script's own
+        // coroutine.yield on the handler thread
         if (lua_gettop(mHandlerState) > 0)
         {
             // Value-bearing yields are reserved for the engine's own use
@@ -596,6 +575,18 @@ RunResult Script::handleEventHandlerStatus(int status)
         destroyHandlerThread();
         return {HandlerRunStatus::Fault, 0};
     }
+}
+
+void Script::changeStateCallback(lua_State* L, int new_state)
+{
+    Script* script = fromLuaState(L);
+    if (script == nullptr || !script->mIsLSL)
+        luaL_error(L, "state changes are not supported here");
+    if (new_state < 0 || (size_t)new_state >= script->mImage->getStateHandlerMasks().size())
+        luaL_error(L, "invalid state change");
+    // Asking for the current state does nothing, not even to an earlier request
+    if (new_state != script->mCurrentState)
+        script->mNextState = new_state;
 }
 
 void Script::destroyHandlerThread()
@@ -912,6 +903,10 @@ void Script::interruptHandler(lua_State* L, int gc)
     if (!execute || !execute->mInExecution || execute->mHandlerState == nullptr)
         return;
 
+    // Only a run window has a quanta to be held to
+    if (!execute->mRunWindowOpen)
+        return;
+
     // GC is parked for the whole window, this can't be ours
     if (gc >= 0)
         return;
@@ -930,15 +925,7 @@ void Script::interruptHandler(lua_State* L, int gc)
     // instead of burning the clock still comes up for preemption and punishment.
     double elapsed = execute->mQuantaClockProvider() - execute->mWindowStart + execute->getAllocationCharge();
     if (elapsed > execute->mQuanta)
-    {
         execute->tryYield(L, elapsed);
-    }
-    else
-    {
-        // Installed early (fire lead, or a withdrawn force-yield). Uninstalls
-        // only if the deadline will bring us back.
-        execute->mInterruptInstaller->uninstallIfPending();
-    }
 }
 
 // static
@@ -1052,11 +1039,8 @@ void Script::tryYield(lua_State* L, double elapsed, bool mandatory)
     // Some quantas are extremely small, so don't punish if they were overrun due to blocking code.
     // Use a higher threshold for punishment in those cases.
     double punish_quanta = std::max(mQuanta, 0.001);
-    // The script ran unbounded through the overrun, but that's the watchdog's
-    // lateness, not the script's. Preemption still sees it in `elapsed`.
-    double overrun = mInterruptInstaller->getInstallOverrun();
     // Discount time spent on work outside the script's control
-    double charged = std::max(elapsed - mExcludedTime - overrun, 0.0);
+    double charged = std::max(elapsed - mExcludedTime, 0.0);
 
     if (interrupt_status == YieldableStatus::OK)
     {

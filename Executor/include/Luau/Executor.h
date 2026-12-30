@@ -1,7 +1,6 @@
 // ServerLua: per-script execution engine shared with the script host.
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -86,90 +85,6 @@ using QuantaClock = double (*)();
 
 QuantaClock resolveDefaultQuantaClock();
 
-using InterruptCallback = void (*)(lua_State* L, int gc);
-
-// Lateness is how far past the intended fire instant the handler actually got
-// installed.
-struct WatchdogStats
-{
-    uint64_t fires = 0;
-    // Fires that landed after the deadline itself, not just after the fire lead
-    uint64_t lateFires = 0;
-    // Watchdog thread wakeups, whether or not they led to a fire. Always zero
-    // for installers without a thread.
-    uint64_t wakes = 0;
-    double latenessSum = 0.0;
-    double latenessMin = 0.0;
-    double latenessMax = 0.0;
-    // The lead in effect, so a stats dump is self-describing
-    double fireLead = 0.0;
-};
-
-// Owns `cb.interrupt` for a run window and decides when it's installed.
-// The handler checks the clock itself, so the contract is a latest install
-// time, not an exact one. One per provisioner, one open window at a time.
-class InterruptInstaller
-{
-public:
-    explicit InterruptInstaller(InterruptCallback handler)
-        : mHandler(handler)
-    {
-    }
-
-    virtual ~InterruptInstaller();
-
-    // Install `cb.interrupt` no later than `seconds` from now. Installing it
-    // earlier is allowed.
-    virtual void installWithin(lua_Callbacks* target, double seconds) = 0;
-
-    // For things that need the script to yield immediately (sleep, force-yield).
-    // Harmless if it's already installed.
-    virtual void installNow() = 0;
-
-    // Forget the deadline. Nothing touches `target` after this returns.
-    virtual void cancel() = 0;
-
-    // From the handler when it had nothing to do: uninstall it if a deadline
-    // install is still pending to bring it back, otherwise leave it resident.
-    // Called at every safepoint while the handler is in early, so the common
-    // "nothing pending" answer stays inline.
-    void uninstallIfPending()
-    {
-        if (mPending.load(std::memory_order_relaxed))
-            uninstallPending();
-    }
-
-    // How far past the deadline the current window's handler went in, in
-    // seconds. Zero until it does, and zero again after the next installWithin().
-    virtual double getInstallOverrun() { return 0.0; }
-
-    virtual WatchdogStats getStats() { return {}; }
-
-protected:
-    virtual void uninstallPending() = 0;
-
-    InterruptCallback mHandler = nullptr;
-    // An installWithin() whose install hasn't landed yet
-    std::atomic<bool> mPending{false};
-};
-
-enum class InterruptInstallPolicy
-{
-    // Resident, or Threaded when the SLuaThreadedQuantaWatchdog fflag is on
-    Default,
-    // Handler stays resident and checks the clock at every safepoint
-    Resident,
-    // A watchdog thread installs the handler just ahead of the deadline
-    Threaded,
-    // A POSIX timer signals the script thread, which installs the handler in
-    // the signal handler. No second thread and no scheduling priority needed.
-    // Linux only, falls back to Threaded elsewhere.
-    Signal,
-};
-
-// Throws std::system_error if the threaded policy can't create its thread.
-std::unique_ptr<InterruptInstaller> createInterruptInstaller(InterruptInstallPolicy policy, InterruptCallback handler, double fireLead);
-
 // Give the embedder a chance to plop their own things into the environment before it's
 // fully set up. This is called before GC fixing / ares perms registration.
 using PopulateEnvironmentCallback = void (*)(IEnvironment& environment, lua_State* L);
@@ -183,13 +98,6 @@ struct HostCallbacks
     lua_setTimerEventCallback setTimerEventCb = nullptr;
     lua_eventHandlerRegistrationCallback eventHandlerRegistrationCb = nullptr;
     QuantaClock quantaClockProvider = nullptr;
-    // Resident is required when quantaClockProvider doesn't track real time
-    // (test fake clocks), since the deadline installers schedule on lua_clock()
-    InterruptInstallPolicy interruptInstallPolicy = InterruptInstallPolicy::Default;
-    // How early, in seconds, the Threaded and Signal policies put the handler in
-    // ahead of the deadline to cover delivery latency. Zero takes the policy's
-    // default. Size it from the harness's lateness stats on the target hardware.
-    double interruptFireLead = 0.0;
     PopulateEnvironmentCallback populateEnvironment = nullptr;
 };
 
@@ -436,10 +344,6 @@ public:
 
     virtual const HostCallbacks& getCallbacks() const = 0;
 
-    // Engine-internal, for Script. Null until the first environment exists.
-    virtual InterruptInstaller* getInterruptInstaller() const = 0;
-    virtual WatchdogStats getWatchdogStats() const = 0;
-
     virtual std::shared_ptr<IEnvironment> createEnvironment(bool is_lsl, uint32_t api_version) = 0;
     virtual std::shared_ptr<IImage> buildImage(std::shared_ptr<IEnvironment> environment, const ImageConfig& config) = 0;
     virtual std::shared_ptr<Script> instantiateScript(const std::shared_ptr<IImage>& image, const ScriptConfig& config) = 0;
@@ -465,20 +369,10 @@ public:
 
     const HostCallbacks& getCallbacks() const override { return mCallbacks; }
 
-    InterruptInstaller* getInterruptInstaller() const override { return mInterruptInstaller.get(); }
-    WatchdogStats getWatchdogStats() const override { return mInterruptInstaller ? mInterruptInstaller->getStats() : WatchdogStats{}; }
-
     std::shared_ptr<IEnvironment> createEnvironment(bool is_lsl, uint32_t api_version) override
     {
         std::shared_ptr<Environment> environment = makeEnvironment(is_lsl, api_version);
         environment->build<S>();
-
-        if (mInterruptInstaller == nullptr)
-        {
-            InterruptCallback handler = lua_callbacks(environment->getBaseState())->interrupt;
-            mInterruptInstaller = createInterruptInstaller(mCallbacks.interruptInstallPolicy, handler, mCallbacks.interruptFireLead);
-        }
-
         return environment;
     }
 
@@ -548,7 +442,6 @@ protected:
 
 private:
     HostCallbacks mCallbacks;
-    std::unique_ptr<InterruptInstaller> mInterruptInstaller;
 };
 
 } // namespace Executor

@@ -119,6 +119,7 @@ if(LUAU_BUILD_TESTS)
     add_executable(Luau.UnitTest)
     add_executable(Luau.Conformance)
     add_executable(Luau.CLI.Test)
+    add_executable(Luau.PropTest)
 endif()
 
 if(LUAU_BUILD_WEB)
@@ -340,13 +341,6 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin|iOS")
     target_link_libraries(osthreads INTERFACE "-lpthread")
 endif ()
 
-# ServerLua: We use threads internally, library consumers need pthreads if applicable.
-target_link_libraries(Luau.Executor PUBLIC osthreads)
-# ServerLua: POSIX timers live in librt on glibc < 2.34, a stub elsewhere
-if(CMAKE_SYSTEM_NAME MATCHES "Linux")
-    target_link_libraries(Luau.Executor PUBLIC "-lrt")
-endif ()
-
 if(LUAU_BUILD_CLI)
     target_compile_options(Luau.Repl.CLI PRIVATE ${LUAU_OPTIONS})
     target_compile_options(Luau.Reduce.CLI PRIVATE ${LUAU_OPTIONS})
@@ -380,7 +374,7 @@ if(LUAU_BUILD_CLI)
 
     target_link_libraries(Luau.Bytecode.CLI PRIVATE Luau.Compiler Luau.VM Luau.CodeGen Luau.CLI.lib)
 
-    target_link_libraries(Luau.Harness.CLI PRIVATE Luau.Compiler Luau.VM Luau.Executor Luau.LSLBuiltins Luau.CLI.lib)
+    target_link_libraries(Luau.Harness.CLI PRIVATE Luau.Compiler Luau.Config Luau.CodeGen Luau.VM Luau.Require Luau.Executor Luau.LSLBuiltins Luau.CLI.lib)
 endif()
 
 if(LUAU_BUILD_TESTS)
@@ -388,7 +382,13 @@ if(LUAU_BUILD_TESTS)
     target_compile_definitions(Luau.UnitTest PRIVATE DOCTEST_CONFIG_DOUBLE_STRINGIFY DOCTEST_CONFIG_USE_STD_HEADERS)
     # ServerLua: tailslide's tests use bare includes rooted at Tailslide/tailslide
     target_include_directories(Luau.UnitTest PRIVATE extern Tailslide/tailslide)
-    target_link_libraries(Luau.UnitTest PRIVATE Luau.Analysis Luau.Bytecode Luau.Compiler Luau.CodeGen)
+    target_link_libraries(Luau.UnitTest PRIVATE Luau.Analysis Luau.Bytecode Luau.Compiler Luau.CodeGen Luau.VM)
+
+    target_compile_options(Luau.PropTest PRIVATE ${LUAU_OPTIONS})
+    target_compile_definitions(Luau.PropTest PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
+    target_include_directories(Luau.PropTest PRIVATE extern extern/rapidcheck/include)
+    # ServerLua: the shared tests/main.cpp initializes tailslide
+    target_link_libraries(Luau.PropTest PRIVATE Luau.Analysis Luau.CodeGen libtailslide)
 
     target_compile_options(Luau.Conformance PRIVATE ${LUAU_OPTIONS})
     target_compile_definitions(Luau.Conformance PRIVATE DOCTEST_CONFIG_DOUBLE_STRINGIFY DOCTEST_CONFIG_USE_STD_HEADERS)
