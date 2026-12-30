@@ -70,6 +70,26 @@ error that names the function and both signatures, and a call that no signature 
 argument errors for the function. An argument that already has an error matches anything and scores
 nothing.
 
+## Host-supplied constants
+
+The same list may hold integer constants, one per line as `const integer NAME = value`, the value decimal or `0x`
+hexadecimal. LSL and SLua scripts then have `NAME` as they have the runtime's own constants: the value is folded into the
+compiled script, and it is a global of every environment made afterwards, so set the list before a VM's first script. A
+list may hold functions, constants or both. No export changed, so the API version is still 5.
+
+A name the runtime already has is ignored when the given value is the runtime's and refuses the list, by name, when it is
+not; this includes SLua's own globals. The same constant listed twice is one constant. Two values for one name, a
+constant and a function of one name, and a line that is not of the form above are refused with the line number. A
+refused list leaves the earlier one in place.
+
+A script that uses the name for something of its own keeps it or is refused. In SLua a local, a parameter or a global
+the script assigns has the script's value. In LSL a declaration of or assignment to the name is a compile error, as it
+is for the runtime's constants. (The runtime folds its own constants even where an SLua script assigns a global of the
+name; host constants are not folded there.)
+
+A host that caches compiled scripts must treat the list as part of the key, because the values are compiled in. The
+stamp of a saved state does not record the list.
+
 ## Releases
 
 Releases come only from CI. The change list of a release is the file `ngc-host/release-notes/<version>.md`

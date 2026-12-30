@@ -190,6 +190,16 @@ SLUA_API int32_t slua_engine_name(char* buf, int32_t cap);
 // SLUA_ERR_UNSUPPORTED_FUNCTION for an os*, iw* or bot* call). A line that is refused leaves the
 // earlier list as it was and returns SLUA_ERR_BAD_ARG with the line and the reason in *err (released
 // with slua_free). Set it before compiling; a compile waits for a list being set.
+//
+// New (no export changed, so the API version is still 5): the same list may hold integer constants, one per line as
+// `const integer NAME = value`, the value decimal or 0x hexadecimal. LSL and SLua scripts then have NAME as they have
+// the runtime's own constants: it is folded into the compiled script, and it is a global of every environment made
+// afterwards (set the list before a VM's first script). A name the runtime already has is ignored when the value is
+// the runtime's and refuses the list, by name, when it is not. The same constant listed twice is one constant; two
+// values for one name, or a constant and a function of one name, are refused with the line. An SLua script that
+// assigns NAME as a global, or declares a local or parameter of that name, has its own value; an LSL script that
+// declares or assigns it is refused, as for the runtime's constants. A host whose compiled scripts are cached must
+// treat the list as part of the key, since the values are compiled in.
 SLUA_API int32_t slua_set_host_functions(const char* definitions, char** err);
 SLUA_API int32_t slua_init(void);
 

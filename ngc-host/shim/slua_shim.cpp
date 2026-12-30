@@ -11,6 +11,7 @@
 #include "luacode.h"
 #include "llsl.h"
 
+#include "Luau/Ast.h"
 #include "Luau/BytecodeHeader.h"
 #include "Luau/Common.h"
 #include "Luau/Compiler.h"
@@ -18,6 +19,7 @@
 #include "Luau/LSLBuiltins.h"
 #include "Luau/LSLCompiler.h"
 #include "Luau/ParseResult.h"
+#include "Luau/Parser.h"
 #include "Luau/Script.h"
 
 #include <tailslide/allocator.hh>
@@ -41,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -532,9 +535,13 @@ int pausingContinuation(lua_State* L, int status)
     return runHost(L, (int)lua_tonumber(L, lua_upvalueindex(1)) + 1, true);
 }
 
+// Defined with the host's constants, below.
+void setHostConstantGlobals(lua_State* L);
+
 void populateEnvironment(IEnvironment& environment, lua_State* L)
 {
     luaSL_set_constant_globals(L);
+    setHostConstantGlobals(L);
     slua_vm* vm = dynamic_cast<slua_vm*>(&environment.getProvisioner());
     if (vm == nullptr)
         return;
@@ -921,6 +928,79 @@ Tailslide::LSLSymbol* resolveHostCall(Tailslide::LSLSymbol* sym, Tailslide::LSLF
     return nullptr;
 }
 
+// The host's integer constants (lines `const integer NAME = value` of the same list). For LSL each is a constant in the
+// symbol table above; for SLua the constant folder and every environment's globals take them from here.
+std::map<std::string, int32_t> gHostConsts;
+std::vector<Tailslide::LSLSymbol*> gHostConstSymbols;
+// While a script compiles: the global names it assigns itself. Those are its own, so they are not folded.
+thread_local const std::unordered_set<std::string>* tScriptGlobals = nullptr;
+
+void setHostConstantGlobals(lua_State* L)
+{
+    std::shared_lock<std::shared_mutex> lock(gHostFnMutex);
+    for (const auto& [name, value] : gHostConsts)
+    {
+        lua_pushnumber(L, (double)value);
+        lua_setglobal(L, name.c_str());
+    }
+}
+
+struct ScriptGlobals : Luau::AstVisitor
+{
+    std::unordered_set<std::string> names;
+
+    void assigned(Luau::AstExpr* target)
+    {
+        if (auto* global = target->as<Luau::AstExprGlobal>())
+            names.insert(global->name.value);
+    }
+    bool visit(Luau::AstStatAssign* node) override
+    {
+        for (Luau::AstExpr* target : node->vars)
+            assigned(target);
+        return true;
+    }
+    bool visit(Luau::AstStatCompoundAssign* node) override
+    {
+        assigned(node->var);
+        return true;
+    }
+    bool visit(Luau::AstStatFunction* node) override
+    {
+        assigned(node->name);
+        return true;
+    }
+};
+
+// The names a script assigns as globals. A script that does not parse gets its errors from the compile.
+std::unordered_set<std::string> globalsAssignedBy(const std::string& source)
+{
+    Luau::Allocator allocator;
+    Luau::AstNameTable nameTable(allocator);
+    Luau::ParseResult parsed = Luau::Parser::parse(source.data(), source.size(), nameTable, allocator, Luau::ParseOptions{});
+    ScriptGlobals found;
+    if (parsed.root != nullptr)
+        parsed.root->visit(&found);
+    return std::move(found.names);
+}
+
+// The SLua constant folder: the runtime's constants, then the host's. The runtime's folder takes a constant's value for a
+// global even where the script assigns that name, so a host constant the script assigns is left to the script.
+void hostConstantCb(const char* library, const char* member, lua_CompileConstant* constant)
+{
+    if (library == nullptr)
+    {
+        auto found = gHostConsts.find(member);
+        if (found != gHostConsts.end())
+        {
+            if (tScriptGlobals == nullptr || tScriptGlobals->count(member) == 0)
+                luau_set_compile_constant_number(constant, (double)found->second);
+            return;
+        }
+    }
+    luauSL_lookup_constant_cb(library, member, constant);
+}
+
 struct HostFnSpec
 {
     std::string name;
@@ -960,6 +1040,77 @@ bool isIdentifier(const std::string& s)
     for (char c : s)
         if (!(std::isalnum((unsigned char)c) || c == '_'))
             return false;
+    return true;
+}
+
+// Decimal (with an optional minus) or 0x hexadecimal, 32 bits, nothing after it. Hexadecimal above 0x7FFFFFFF wraps to
+// a negative value, as in builtins.txt.
+bool parseHostInteger(const std::string& text, int32_t& out)
+{
+    const bool hex = text.compare(0, 2, "0x") == 0 || text.compare(0, 2, "0X") == 0;
+    const bool negative = !hex && !text.empty() && text[0] == '-';
+    size_t i = hex ? 2 : (negative ? 1 : 0);
+    if (i >= text.size())
+        return false;
+    const uint64_t base = hex ? 16 : 10;
+    const uint64_t limit = hex ? 0xFFFFFFFFull : (negative ? 0x80000000ull : 0x7FFFFFFFull);
+    uint64_t v = 0;
+    for (; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        uint64_t digit;
+        if (c >= '0' && c <= '9')
+            digit = (uint64_t)(c - '0');
+        else if (hex && c >= 'a' && c <= 'f')
+            digit = (uint64_t)(c - 'a') + 10;
+        else if (hex && c >= 'A' && c <= 'F')
+            digit = (uint64_t)(c - 'A') + 10;
+        else
+            return false;
+        v = v * base + digit;
+        if (v > limit)
+            return false;
+    }
+    out = (int32_t)(uint32_t)(negative ? 0 - v : v);
+    return true;
+}
+
+struct HostConstSpec
+{
+    std::string name;
+    int32_t value = 0;
+};
+
+// `const integer NAME = value`; false with why set when the line is not one.
+bool parseHostConstantLine(const std::string& line, HostConstSpec& spec, std::string& why)
+{
+    const size_t equals = line.find('=');
+    std::istringstream head(line.substr(0, equals));
+    std::istringstream tail(equals == std::string::npos ? std::string() : line.substr(equals + 1));
+    std::string keyword, type, value, extra;
+    head >> keyword >> type >> spec.name >> extra;
+    const bool headOk = equals != std::string::npos && !spec.name.empty() && extra.empty();
+    tail >> value >> extra;
+    if (!headOk || value.empty() || !extra.empty())
+    {
+        why = "not of the form `const integer NAME = value`";
+        return false;
+    }
+    if (type != "integer")
+    {
+        why = "a host constant is an integer, not `" + type + "'";
+        return false;
+    }
+    if (!isIdentifier(spec.name))
+    {
+        why = "`" + spec.name + "' is not a name";
+        return false;
+    }
+    if (!parseHostInteger(value, spec.value))
+    {
+        why = "`" + value + "' is not a 32 bit integer";
+        return false;
+    }
     return true;
 }
 
@@ -1040,6 +1191,52 @@ bool parseHostFunctionLine(const std::string& line, HostFnSpec& spec, std::strin
 }
 } // namespace
 
+namespace
+{
+std::unordered_set<std::string> gRuntimeGlobals;
+std::once_flag gRuntimeGlobalsOnce;
+
+void recordRuntimeGlobals(IEnvironment&, lua_State* L)
+{
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    const int globals = lua_gettop(L);
+    lua_pushnil(L);
+    while (lua_next(L, globals) != 0)
+    {
+        if (lua_type(L, -2) == LUA_TSTRING)
+            gRuntimeGlobals.insert(lua_tostring(L, -2));
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
+// The names are read once from an SLua environment made for the purpose and thrown away.
+const std::unordered_set<std::string>& runtimeGlobals()
+{
+    std::call_once(gRuntimeGlobalsOnce, []() {
+        HostCallbacks callbacks;
+        callbacks.clockProvider = clockProvider;
+        callbacks.populateEnvironment = recordRuntimeGlobals;
+        slua_vm vm(callbacks);
+        std::shared_ptr<IEnvironment> environment = vm.createEnvironment(false, 0);
+        // These two are given to each script, not to its environment.
+        gRuntimeGlobals.insert("LLEvents");
+        gRuntimeGlobals.insert("LLTimers");
+    });
+    return gRuntimeGlobals;
+}
+
+// True when the table's symbol of this name is one the runtime has, not one the previous host list defined.
+Tailslide::LSLSymbol* runtimeSymbol(const std::string& name)
+{
+    Tailslide::LSLSymbol* found = Tailslide::gBuiltinsSymbolTable.lookup(name.c_str(), Tailslide::SYM_ANY);
+    if (std::find(gHostFnSymbols.begin(), gHostFnSymbols.end(), found) != gHostFnSymbols.end() ||
+        std::find(gHostConstSymbols.begin(), gHostConstSymbols.end(), found) != gHostConstSymbols.end())
+        return nullptr;
+    return found;
+}
+} // namespace
+
 SLUA_API int32_t slua_set_host_functions(const char* definitions, char** err)
 {
     SLUA_TRY
@@ -1048,6 +1245,7 @@ SLUA_API int32_t slua_set_host_functions(const char* definitions, char** err)
     slua_init();
 
     std::vector<HostFnSpec> specs;
+    std::vector<HostConstSpec> consts;
     if (definitions != nullptr)
     {
         std::istringstream lines{std::string(definitions)};
@@ -1059,6 +1257,38 @@ SLUA_API int32_t slua_set_host_functions(const char* definitions, char** err)
             const size_t first = line.find_first_not_of(" \t\r");
             if (first == std::string::npos || line.compare(first, 2, "//") == 0)
                 continue;
+            std::string keyword;
+            std::istringstream(line) >> keyword;
+            if (keyword == "const")
+            {
+                HostConstSpec constant;
+                std::string why;
+                bool listed = false;
+                if (parseHostConstantLine(line, constant, why))
+                {
+                    // The same constant again says nothing new; another value, or a function of the name, is a mistake.
+                    for (const HostConstSpec& other : consts)
+                    {
+                        if (other.name != constant.name)
+                            continue;
+                        listed = true;
+                        if (other.value != constant.value)
+                            why = constant.name + " is listed twice";
+                    }
+                    for (const HostFnSpec& other : specs)
+                        if (other.name == constant.name)
+                            why = constant.name + " is listed twice";
+                }
+                if (!why.empty())
+                {
+                    if (err != nullptr)
+                        *err = dupString("line " + std::to_string(lineNo) + ": " + line.substr(first) + ": " + why);
+                    return SLUA_ERR_BAD_ARG;
+                }
+                if (!listed)
+                    consts.push_back(std::move(constant));
+                continue;
+            }
             HostFnSpec spec;
             std::string why;
             if (!parseHostFunctionLine(line, spec, why))
@@ -1077,25 +1307,69 @@ SLUA_API int32_t slua_set_host_functions(const char* definitions, char** err)
                     return SLUA_ERR_BAD_ARG;
                 }
             }
+            for (const HostConstSpec& other : consts)
+            {
+                if (other.name == spec.name)
+                {
+                    if (err != nullptr)
+                        *err = dupString("line " + std::to_string(lineNo) + ": " + spec.name + " is listed twice");
+                    return SLUA_ERR_BAD_ARG;
+                }
+            }
             specs.push_back(std::move(spec));
         }
     }
 
+    // Read before the lock: making the environment takes the lock itself.
+    static const std::unordered_set<std::string> none;
+    const std::unordered_set<std::string>& globals = consts.empty() ? none : runtimeGlobals();
+
     std::unique_lock<std::shared_mutex> lock(gHostFnMutex);
-    // The names the previous list defined are not the runtime's, so they do not count as taken.
+    // Every name is checked against the runtime's own before anything changes, so a refused list leaves the earlier one.
+    auto taken = [err](const std::string& name) {
+        if (err != nullptr)
+            *err = dupString(name + " is already defined by the runtime");
+        return SLUA_ERR_BAD_ARG;
+    };
+    for (const HostFnSpec& spec : specs)
+        if (runtimeSymbol(spec.name) != nullptr)
+            return taken(spec.name);
+    std::vector<HostConstSpec> added;
+    for (const HostConstSpec& constant : consts)
+    {
+        if (Tailslide::LSLSymbol* sym = runtimeSymbol(constant.name))
+        {
+            // The runtime's own constant with the same value is left as it is.
+            auto* value = sym->getSymbolType() == Tailslide::SYM_VARIABLE ? sym->getConstantValue() : nullptr;
+            if (value != nullptr && value->getIType() == Tailslide::LST_INTEGER &&
+                static_cast<Tailslide::LSLIntegerConstant*>(value)->getValue() == constant.value)
+                continue;
+            return taken(constant.name);
+        }
+        // Globals of SLua alone, and the tables the host's functions are bound under.
+        if (globals.count(constant.name) != 0 || constant.name == "ossl" || constant.name == "iw" || constant.name == "bot")
+            return taken(constant.name);
+        added.push_back(constant);
+    }
+
     for (Tailslide::LSLSymbol* old : gHostFnSymbols)
+        Tailslide::gBuiltinsSymbolTable.remove(old);
+    for (Tailslide::LSLSymbol* old : gHostConstSymbols)
         Tailslide::gBuiltinsSymbolTable.remove(old);
     gHostFnSymbols.clear();
     gHostFnOverloads.clear();
-    // Every name is checked against the runtime's own before anything is defined, so a refused list defines nothing.
-    for (const HostFnSpec& spec : specs)
+    gHostConstSymbols.clear();
+    gHostConsts.clear();
+    for (const HostConstSpec& constant : added)
     {
-        if (Tailslide::gBuiltinsSymbolTable.lookup(spec.name.c_str(), Tailslide::SYM_ANY) != nullptr)
-        {
-            if (err != nullptr)
-                *err = dupString(spec.name + " is already defined by the runtime");
-            return SLUA_ERR_BAD_ARG;
-        }
+        auto* sym = gHostFnAllocator.newTracked<Tailslide::LSLSymbol>(gHostFnAllocator.copyStr(constant.name.c_str()),
+            Tailslide::LSLType::get(Tailslide::LST_INTEGER), Tailslide::SYM_VARIABLE, Tailslide::SYM_BUILTIN);
+        auto* value = gHostFnAllocator.newTracked<Tailslide::LSLIntegerConstant>(constant.value);
+        value->markStatic();
+        sym->setConstantValue(value);
+        Tailslide::gBuiltinsSymbolTable.define(sym);
+        gHostConstSymbols.push_back(sym);
+        gHostConsts[constant.name] = constant.value;
     }
     std::map<std::string, Tailslide::LSLSymbol*> firstOfName;
     for (const HostFnSpec& spec : specs)
@@ -1197,6 +1471,17 @@ SLUA_API int32_t slua_compile(const char* src, size_t len, int32_t is_lsl, uint8
             copts.debugLevel = 1;
             copts.typeInfoLevel = 1;
             copts.libraryMemberConstantCb = &luauSL_lookup_constant_cb;
+            std::unordered_set<std::string> own;
+            if (!gHostConsts.empty())
+            {
+                own = globalsAssignedBy(source);
+                copts.libraryMemberConstantCb = &hostConstantCb;
+            }
+            tScriptGlobals = &own;
+            struct Reset
+            {
+                ~Reset() { tScriptGlobals = nullptr; }
+            } reset;
             asset = Luau::compileAssetOrThrow(source, 0, copts);
         }
     }
