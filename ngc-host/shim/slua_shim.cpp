@@ -1251,17 +1251,8 @@ SLUA_API int32_t slua_vm_new(int32_t watchdog_mode, slua_vm** out)
     callbacks.populateEnvironment = populateEnvironment;
     callbacks.eventHandlerRegistrationCb = handlerRegistration;
     callbacks.setTimerEventCb = timerEventRequest;
-    switch (watchdog_mode)
-    {
-    case SLUA_WATCHDOG_RESIDENT:
-        callbacks.interruptInstallPolicy = InterruptInstallPolicy::Resident;
-        break;
-    case SLUA_WATCHDOG_THREADED:
-        callbacks.interruptInstallPolicy = InterruptInstallPolicy::Threaded;
-        break;
-    default:
-        break;
-    }
+    // The runtime has one way to interrupt a script (the handler is always installed), so every mode behaves the same.
+    (void)watchdog_mode;
     *out = new slua_vm(callbacks);
     return SLUA_OK;
     SLUA_CATCH
@@ -1309,9 +1300,9 @@ SLUA_API int32_t slua_watchdog_stats(slua_vm* vm, uint64_t* fires, uint64_t* lat
     SLUA_TRY
     if (vm == nullptr || fires == nullptr || late_fires == nullptr)
         return SLUA_ERR_BAD_ARG;
-    WatchdogStats st = vm->getWatchdogStats();
-    *fires = st.fires;
-    *late_fires = st.lateFires;
+    // The runtime has no watchdog thread, so there are no fires to count.
+    *fires = 0;
+    *late_fires = 0;
     return SLUA_OK;
     SLUA_CATCH
 }

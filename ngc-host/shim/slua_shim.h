@@ -80,7 +80,8 @@
 // Return code a host function uses to ask for a yield instead of returning values.
 #define SLUA_RET_YIELD (-1000)
 
-// Watchdog modes for slua_vm_new.
+// Watchdog modes for slua_vm_new. The runtime now has one way to interrupt a script, so the three modes
+// behave the same and slua_watchdog_stats reports zero; the values stay so that a host built earlier works.
 #define SLUA_WATCHDOG_DEFAULT 0
 #define SLUA_WATCHDOG_RESIDENT 1
 #define SLUA_WATCHDOG_THREADED 2
